@@ -745,6 +745,11 @@ export default {
   'systemConfig.modelsDevSourceUrlInvalid': 'Download URL cannot be empty',
   'systemConfig.modelsDevIntervalInvalid': 'models.dev refresh interval cannot be less than 1 minute',
 
+  'systemConfig.maskingManagement': 'Data Masking',
+  'systemConfig.maskingManagementDesc': 'Masks sensitive data (API keys, tokens, private keys, passwords, emails, phone numbers) in what is sent upstream, and restores the placeholders in the reply. Masking applies only between the gateway and upstream: the client and the logs still see the real values.',
+  'systemConfig.maskingEnabled': 'Enable Data Masking',
+  'systemConfig.maskingEnabledHint': 'When on, secrets and personal data in the upstream request body are replaced with placeholders like {{API_KEY_xxxxxxxx}}; the same value always maps to the same placeholder, so conversation caching is unaffected. Off by default.',
+
   /* ========== Model Config Rules ========== */
   'modelConfigRule.title': 'Model Config Rules',
   'modelConfigRule.dbSection': 'Model Info Database',

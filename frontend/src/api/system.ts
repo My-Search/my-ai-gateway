@@ -15,6 +15,8 @@ export interface SystemConfig {
   models_dev_file: string
   models_dev_source_url: string
   models_dev_refresh_interval_minutes: string
+  /** 数据脱敏开关：'1' 开启，'0' 关闭（默认） */
+  masking_enabled: string
 }
 
 export const systemApi = {

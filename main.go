@@ -77,6 +77,12 @@ func main() {
 
 	relayCore := relay.NewRelayCore(st)
 
+	// 数据脱敏开关：与超时上下限一致，逐请求读取系统配置（masking_enabled，
+	// 默认关闭），设置页改动即时生效。
+	relayCore.MaskingEnabledFn = func() bool {
+		return cfgSvc.GetValue(context.Background(), service.KeyMaskingEnabled, "0") == "1"
+	}
+
 	logSSE := logsvc.NewLogSseService()
 	logWriter := logsvc.NewLogWriter(st, logSSE, cfgSvc)
 	relayCore.LogWriter = logWriter

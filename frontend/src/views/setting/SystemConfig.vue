@@ -151,6 +151,19 @@
       </ConfigField>
     </ConfigSection>
 
+    <!-- ══ 数据脱敏 ══ -->
+    <ConfigSection id="sc-masking" :title="t('systemConfig.maskingManagement')"
+                   :desc="t('systemConfig.maskingManagementDesc')" icon="eye-off">
+      <ConfigField :label="t('systemConfig.maskingEnabled')" :hint="t('systemConfig.maskingEnabledHint')" wide>
+        <div class="inline-control">
+          <ToggleSwitch :model-value="form.masking_enabled === '1'" :show-label="false" @update:model-value="toggleMasking" />
+          <span class="inline-hint">
+            {{ form.masking_enabled === '1' ? t('common.enabled') : t('common.disabled') }}
+          </span>
+        </div>
+      </ConfigField>
+    </ConfigSection>
+
     <template #footer>
       <span class="footer-hint">
         <SvgIcon :name="hasChanges ? 'alert' : 'check'" :size="13" />
@@ -205,6 +218,7 @@ const sections = computed(() => [
   { id: 'sc-probe', label: t('systemConfig.probeManagement'), icon: 'monitor' },
   { id: 'sc-refresh', label: t('systemConfig.modelRefreshManagement'), icon: 'refresh' },
   { id: 'sc-models-dev', label: t('systemConfig.modelsDevManagement'), icon: 'download' },
+  { id: 'sc-masking', label: t('systemConfig.maskingManagement'), icon: 'eye-off' },
 ])
 
 const form = reactive({
@@ -222,7 +236,8 @@ const form = reactive({
   models_dev_enabled: '1',
   models_dev_file: 'data/models.json',
   models_dev_source_url: 'https://models.dev/models.json',
-  models_dev_refresh_interval_minutes: 30
+  models_dev_refresh_interval_minutes: 30,
+  masking_enabled: '0'
 })
 
 /** 表单是否已被修改但未保存 */
@@ -272,6 +287,7 @@ async function loadConfig() {
       form.models_dev_source_url = res.data.data.models_dev_source_url || 'https://models.dev/models.json'
       const modelsDevInterval = parseInt(res.data.data.models_dev_refresh_interval_minutes)
       form.models_dev_refresh_interval_minutes = Number.isNaN(modelsDevInterval) ? 30 : modelsDevInterval
+      form.masking_enabled = res.data.data.masking_enabled === '1' ? '1' : '0'
       // 加载完成后记录初始快照
       snapshotForm()
     }
@@ -288,6 +304,10 @@ function toggleCleanup(v: boolean) {
 
 function toggleModelsDev(v: boolean) {
   form.models_dev_enabled = v ? '1' : '0'
+}
+
+function toggleMasking(v: boolean) {
+  form.masking_enabled = v ? '1' : '0'
 }
 
 async function handleSave() {
@@ -355,7 +375,8 @@ async function handleSave() {
       models_dev_enabled: form.models_dev_enabled,
       models_dev_file: String(form.models_dev_file || '').trim(),
       models_dev_source_url: String(form.models_dev_source_url || '').trim(),
-      models_dev_refresh_interval_minutes: String(form.models_dev_refresh_interval_minutes)
+      models_dev_refresh_interval_minutes: String(form.models_dev_refresh_interval_minutes),
+      masking_enabled: form.masking_enabled
     })
     if (res.data.success) {
       open({ title: t('common.success'), message: t('systemConfig.saveSuccess') })

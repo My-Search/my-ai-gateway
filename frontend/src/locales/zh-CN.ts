@@ -745,6 +745,11 @@ export default {
   'systemConfig.modelsDevSourceUrlInvalid': '下载地址不能为空',
   'systemConfig.modelsDevIntervalInvalid': 'models.dev 刷新间隔不能小于 1 分钟',
 
+  'systemConfig.maskingManagement': '数据脱敏',
+  'systemConfig.maskingManagementDesc': '对发往上游渠道的请求内容做敏感信息脱敏（API Key、令牌、私钥、密码、邮箱、手机号等），上游回复中的占位符自动还原。脱敏只发生在网关与上游之间：客户端与日志看到的仍是原值。',
+  'systemConfig.maskingEnabled': '启用数据脱敏',
+  'systemConfig.maskingEnabledHint': '开启后，发往上游的请求体中的机密与个人信息将被替换为形如 {{API_KEY_xxxxxxxx}} 的占位符；同一值始终使用同一占位符，不影响多轮对话的缓存。默认关闭。',
+
   /* ========== Model Config Rules ========== */
   'modelConfigRule.title': '模型配置规则',
   'modelConfigRule.dbSection': '模型信息数据库',

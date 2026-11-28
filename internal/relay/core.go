@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/my-search/my-ai-gateway/internal/masking"
 	"github.com/my-search/my-ai-gateway/internal/models"
 	"github.com/my-search/my-ai-gateway/internal/relay/logsvc"
 )
@@ -38,6 +39,14 @@ type RelayCore struct {
 
 	// PreprocessDeps supplies prompt-injection / model-flag lookups.
 	PreprocessDeps PreprocessDeps
+
+	// MaskingEnabledFn reports whether data masking (脱敏) is on, read per
+	// request from the system configuration (masking_enabled, default off).
+	// While it is on, what goes upstream has its secrets and personal data
+	// swapped for placeholders (internal/masking), and the vendor's answer
+	// has them swapped back, streams included: the client and the logs see
+	// the real thing, the upstream never does. Nil means off.
+	MaskingEnabledFn func() bool
 
 	// baseTransport is the connection-pool placeholder template: it is never
 	// used for real requests, only cloned per dynamic timeout value
@@ -92,6 +101,12 @@ func NewRelayCore(store DataStore) *RelayCore {
 		clientCache:      map[int64]*http.Client{},
 		maxCachedClients: 16,
 	}
+}
+
+// maskingOn says data masking is on for this request: the system switch is
+// read per call, so turning it on in settings takes effect at once.
+func (c *RelayCore) maskingOn() bool {
+	return c.MaskingEnabledFn != nil && c.MaskingEnabledFn()
 }
 
 // clientFor returns an http.Client whose ResponseHeaderTimeout equals the
@@ -407,6 +422,10 @@ func (c *RelayCore) callProvider(ctx context.Context, attemptCtx context.Context
 	req *InternalRequest, candidate RoutingCandidate, provider, traceID string, timeoutMs int64) (string, int, *int64, error) {
 
 	upstreamBody := BuildProviderRequest(ReqForCandidate(req, candidate), provider)
+	if c.maskingOn() {
+		// 脱敏开启：发往上游的请求体中，机密与个人信息换成占位符。
+		upstreamBody = masking.MaskBody(upstreamBody)
+	}
 	endpoint := buildProviderURL(candidate, provider, req.EndpointPath)
 	headers := buildProviderHeaders(candidate, provider)
 
@@ -446,13 +465,21 @@ func (c *RelayCore) callProvider(ctx context.Context, attemptCtx context.Context
 	}
 
 	if isRequestFaultStatus(resp.StatusCode) {
-		return "", resp.StatusCode, firstByte, NewNonRetryableError(resp.StatusCode, string(buf))
+		return "", resp.StatusCode, firstByte, NewNonRetryableError(resp.StatusCode, c.restoreUpstream(string(buf)))
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return string(buf), resp.StatusCode, firstByte, nil
+		return c.restoreUpstream(string(buf)), resp.StatusCode, firstByte, nil
 	}
 	return "", resp.StatusCode, firstByte,
-		fmt.Errorf("Provider error: %d body: %s", resp.StatusCode, string(buf))
+		fmt.Errorf("Provider error: %d body: %s", resp.StatusCode, c.restoreUpstream(string(buf)))
+}
+
+// restoreUpstream puts the masked values back in an upstream response body.
+// Unconditional by design (magpie's rule): a value masked while the switch
+// was on must come back even if it was turned off mid-flight, and Restore
+// is the text unchanged whenever nothing was ever stored.
+func (c *RelayCore) restoreUpstream(body string) string {
+	return masking.RestoreBody(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -800,6 +827,10 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 	startTime time.Time) (error, *int64) {
 
 	upstreamBody := BuildProviderRequest(ReqForCandidate(req, candidate), provider)
+	if c.maskingOn() {
+		// 脱敏开启：流式请求同样在发往上游前脱敏。
+		upstreamBody = masking.MaskBody(upstreamBody)
+	}
 	endpoint := buildProviderURL(candidate, provider, req.EndpointPath)
 	headers := buildProviderHeaders(candidate, provider)
 
@@ -819,11 +850,11 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 
 	if isRequestFaultStatus(resp.StatusCode) {
 		body, _ := io.ReadAll(resp.Body)
-		return NewNonRetryableError(resp.StatusCode, string(body)), nil
+		return NewNonRetryableError(resp.StatusCode, c.restoreUpstream(string(body))), nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("Provider stream error: %d body: %s", resp.StatusCode, string(body)), nil
+		return fmt.Errorf("Provider stream error: %d body: %s", resp.StatusCode, c.restoreUpstream(string(body))), nil
 	}
 
 	if internalClient && sink.OnEvent != nil {
@@ -832,6 +863,12 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 	}
 
 	var firstByte *int64
+	// 脱敏还原器：开关开启，或此前脱敏过（值库非空，响应仍可能带回占位符）
+	// 时挂上；从未用过脱敏时为 nil，零开销。
+	var restorer *streamRestorer
+	if c.maskingOn() || masking.Active() {
+		restorer = newStreamRestorer(provider)
+	}
 	reader := resp.Body
 	buf := make([]byte, 0, 4096)
 	readBuf := make([]byte, 4096)
@@ -883,16 +920,23 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 					}
 					block := string(buf[:idx])
 					buf = buf[idx+2:]
-					if c.dispatchSseBlock(block, provider, clientFormat, req.Model, state, acc, sink, traceID) {
+					// 脱敏还原在 restorer 内完成：占位符会被模型按 token 拆进
+					// 多个 SSE 事件，需要扣住相关事件等补齐后统一还原。刻意
+					// 不查开关——开关中途关闭也要把已脱敏的值还原回来。
+					if c.dispatchSseBlock(block, provider, clientFormat, req.Model, state, acc, sink, traceID, restorer) {
 						// Real content reached the caller: the stream is making
 						// progress, so restart the no-progress deadline.
 						resetTimer(noProgress, noProgressMs)
 					}
 				}
 			}
-			if readErr != nil {
-				if readErr == io.EOF {
-					// Flush translator terminator (Java translateStreamEnd).
+				if readErr != nil {
+					if readErr == io.EOF {
+						// 先放行脱敏还原器扣住的事件，再发翻译终结帧，保持事件顺序。
+						for _, ev := range restorer.flush() {
+							c.processSseEvent(ev, provider, clientFormat, req.Model, state, acc, sink, traceID)
+						}
+						// Flush translator terminator (Java translateStreamEnd).
 					if clientFormat != provider {
 						if flushed := TranslateStreamEnd(state, provider, req.Model); len(flushed) > 0 {
 							for _, payload := range flushed {
@@ -932,49 +976,63 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 // It reports whether the block carried anything beyond an inert heartbeat.
 // Pure liveness frames (SSE comments, empty deltas) return false so they cannot
 // keep the no-progress deadline alive; see isInertHeartbeat for the (one-sided)
-// classification.
+// classification. Events a masking restorer holds back count the same way:
+// they will be forwarded once the pending placeholder resolves, so a stall
+// during the hold still trips the no-progress deadline.
 func (c *RelayCore) dispatchSseBlock(block, provider, clientFormat, originalModel string,
-	state StreamTranslateState, acc *streamAccumulator, sink StreamSink, traceID string) bool {
+	state StreamTranslateState, acc *streamAccumulator, sink StreamSink, traceID string,
+	restorer *streamRestorer) bool {
 
-	// progress stays false only while every event in the block is an inert
-	// heartbeat; the first event carrying output flips it.
 	progress := false
-	events := ParseSseEventBlock(block)
-	for _, ev := range events {
-		if ev.Data == "[DONE]" {
-			if provider != clientFormat {
-				if flushed := TranslateStreamEnd(state, provider, originalModel); len(flushed) > 0 {
-					for _, payload := range flushed {
-						addTranslated(sink, payload)
-					}
-				}
+	for _, ev := range ParseSseEventBlock(block) {
+		for _, e := range feedStreamEvent(restorer, ev) {
+			if c.processSseEvent(e, provider, clientFormat, originalModel, state, acc, sink, traceID) {
+				progress = true
 			}
-			continue
-		}
-		// Accumulate raw text content for reroute context splicing.
-		if text := ExtractTextContentFromRawData(ev.Data, provider); text != "" {
-			c.ContentMgr.Append(traceID, text)
-			acc.content.WriteString(text)
-		}
-		if pt, ct, tt, ok := ExtractUsageFromSseData(ev.Data); ok {
-			acc.promptTokens, acc.completionTokens, acc.totalTokens = pt, ct, tt
-		}
-		if !isInertHeartbeat(ev.Data) {
-			progress = true
-		}
-		if provider == clientFormat {
-			payload := ReplaceModelInJSON(ev.Data, originalModel)
-			if sink.OnEvent != nil {
-				sink.OnEvent(ev.Event, payload)
-			}
-			continue
-		}
-		translated := TranslateStreamEvent(state, provider, ev.Event, ev.Data, originalModel)
-		for _, payload := range translated {
-			addTranslated(sink, payload)
 		}
 	}
 	return progress
+}
+
+// processSseEvent forwards one parsed SSE event: text and usage accumulation,
+// then passthrough or translation to the sink. It reports whether the event
+// carried anything beyond an inert heartbeat.
+func (c *RelayCore) processSseEvent(ev SseEvent, provider, clientFormat, originalModel string,
+	state StreamTranslateState, acc *streamAccumulator, sink StreamSink, traceID string) bool {
+
+	if ev.Data == "[DONE]" {
+		if provider != clientFormat {
+			if flushed := TranslateStreamEnd(state, provider, originalModel); len(flushed) > 0 {
+				for _, payload := range flushed {
+					addTranslated(sink, payload)
+				}
+			}
+		}
+		return false
+	}
+	// Accumulate raw text content for reroute context splicing.
+	if text := ExtractTextContentFromRawData(ev.Data, provider); text != "" {
+		c.ContentMgr.Append(traceID, text)
+		acc.content.WriteString(text)
+	}
+	if pt, ct, tt, ok := ExtractUsageFromSseData(ev.Data); ok {
+		acc.promptTokens, acc.completionTokens, acc.totalTokens = pt, ct, tt
+	}
+	if isInertHeartbeat(ev.Data) {
+		return false
+	}
+	if provider == clientFormat {
+		payload := ReplaceModelInJSON(ev.Data, originalModel)
+		if sink.OnEvent != nil {
+			sink.OnEvent(ev.Event, payload)
+		}
+		return true
+	}
+	translated := TranslateStreamEvent(state, provider, ev.Event, ev.Data, originalModel)
+	for _, payload := range translated {
+		addTranslated(sink, payload)
+	}
+	return true
 }
 
 // addTranslated splits translated payloads on newlines and forwards them.

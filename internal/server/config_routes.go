@@ -118,6 +118,11 @@ func registerConfigRoutes(g *gin.RouterGroup, d Deps) {
 					httpx.OK(c, failureEnvelope("models.dev 缓存开关值无效，必须为 0 或 1"))
 					return
 				}
+			case "masking_enabled":
+				if v != "0" && v != "1" {
+					httpx.OK(c, failureEnvelope("数据脱敏开关值无效，必须为 0 或 1"))
+					return
+				}
 			case "models_dev_file":
 				if strings.TrimSpace(v) == "" {
 					httpx.OK(c, failureEnvelope("models.dev 数据文件路径不能为空"))

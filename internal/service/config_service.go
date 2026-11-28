@@ -28,6 +28,7 @@ const (
 	KeyModelsDevFile                   = "models_dev_file"
 	KeyModelsDevSourceURL              = "models_dev_source_url"
 	KeyModelsDevRefreshIntervalMins    = "models_dev_refresh_interval_minutes"
+	KeyMaskingEnabled                  = "masking_enabled"
 )
 
 // SystemConfigOrder is the exact insertion order of GET /admin/api/config/system.
@@ -46,6 +47,7 @@ var SystemConfigOrder = []string{
 	KeyModelsDevFile,
 	KeyModelsDevSourceURL,
 	KeyModelsDevRefreshIntervalMins,
+	KeyMaskingEnabled,
 }
 
 // systemConfigDefaults mirrors the fallbacks in AdminConfigService.
@@ -64,6 +66,7 @@ var systemConfigDefaults = map[string]string{
 	KeyModelsDevFile:                   "data/models.json",
 	KeyModelsDevSourceURL:              "https://models.dev/models.json",
 	KeyModelsDevRefreshIntervalMins:    "30",
+	KeyMaskingEnabled:                  "0",
 }
 
 // ConfigService reads and writes admin_config.
