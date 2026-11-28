@@ -1,5 +1,5 @@
 <template>
-  <span class="fav-avatar" :style="{ background: gradient, width: size + 'px', height: size + 'px' }">
+  <span class="fav-avatar" :style="{ background: loaded ? '#fff' : gradient, width: size + 'px', height: size + 'px' }">
     <span v-if="!loaded" class="fav-avatar-letter">{{ letter }}</span>
     <img
       v-if="!failed"
@@ -47,8 +47,8 @@ function iconGradient(name: string): string {
 
 const gradient = computed(() => iconGradient(props.name))
 
-/* 抓取期间与失败时展示字母（img 未加载完成不绘制内容，透明区不会遮挡字母），
-   加载成功后移除字母，避免透明底 favicon 与字母叠加 */
+/* 抓取期间与失败时展示字母与花色底色（img 未加载完成不绘制内容，透明区不会
+   遮挡字母）；加载成功后底色换白并移除字母，favicon 在白底上展示原貌 */
 const loaded = ref(false)
 const failed = ref(false)
 
