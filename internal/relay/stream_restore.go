@@ -49,8 +49,8 @@ func (r *streamRestorer) feed(ev SseEvent) []SseEvent {
 		out := r.flush()
 		return append(out, ev)
 	}
-	// 单事件内完整的占位符在此还原：值库里存的是渲染请求体中的转义形态，
-	// 与原生 JSON 文本一致，直接替换即可保持载荷有效。
+	// 单事件内完整的占位符在此还原：RestoreBody 把记忆的解码值按 JSON
+	// 转义形态写回原生 JSON 文本，替换后载荷仍有效。
 	if data := masking.RestoreBody(ev.Data); data != ev.Data {
 		ev.Data = data
 	}

@@ -2,6 +2,7 @@ package masking
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -178,7 +179,9 @@ func TestRestoreLeavesUnknownPlaceholder(t *testing.T) {
 	}
 }
 
-// Bearer tokens in tool-call style JSON are masked and put back.
+// Bearer tokens in tool-call style JSON are masked and put back. MaskBody
+// re-marshals a masked body, so key order is normalized (Go sorts map
+// keys): the restored body is compared by value, not byte for byte.
 func TestBearerInJSON(t *testing.T) {
 	reset(t)
 	body := `{"messages":[{"role":"user","content":"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c"}]}`
@@ -190,8 +193,16 @@ func TestBearerInJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(masked), &probe); err != nil {
 		t.Fatalf("masked body is not valid JSON: %v", err)
 	}
-	if got := RestoreBody(masked); got != body {
-		t.Fatalf("restore changed the body:\n%s", got)
+	restored := RestoreBody(masked)
+	var got, want any
+	if err := json.Unmarshal([]byte(restored), &got); err != nil {
+		t.Fatalf("restored body is not valid JSON: %v\n%s", err, restored)
+	}
+	if err := json.Unmarshal([]byte(body), &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("restore changed the body:\n%s", restored)
 	}
 }
 
@@ -246,5 +257,126 @@ func TestActive(t *testing.T) {
 	Mask("sk-proj-aBcDeFgHiJkLmNoPqRsTuVwXyZ012345")
 	if !Active() {
 		t.Fatal("store should be active after masking")
+	}
+}
+
+// 2026-11 事故回归：Go 的 json.Marshal 把 content 里的 <mail@host> 渲染成
+// \u003cmail@host\u003e，旧实现的文本级正则会从 u003c 开始吃掉转义序列，
+// 留下孤悬反斜杠，上游收到非法 JSON（"请求体不是合法 JSON"）。现在的
+// MaskBody 只对解码后的字符串值脱敏，掩码后必须仍是合法 JSON，还原后
+// 原文完整回来。
+func TestMaskBodyKeepsEscapeSequencesValid(t *testing.T) {
+	reset(t)
+	content := "联系 zhuangjie <2119299531@qq.com> 确认，<test@example.com> 也行"
+	body, _ := json.Marshal(map[string]any{
+		"messages": []map[string]any{
+			{"role": "tool", "tool_call_id": "call_1", "content": content},
+		},
+	})
+	masked := MaskBody(string(body))
+	var probe struct {
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(masked), &probe); err != nil {
+		t.Fatalf("masked body is not valid JSON: %v\n%s", err, masked)
+	}
+	if strings.Contains(masked, "2119299531@qq.com") || strings.Contains(masked, "test@example.com") {
+		t.Fatalf("email survived masking: %s", masked)
+	}
+	if !strings.Contains(masked, "{{EMAIL_") {
+		t.Fatalf("no email placeholder in masked body: %s", masked)
+	}
+	if strings.Contains(masked, `\{{`) {
+		t.Fatalf("bare backslash before placeholder — escape eaten: %s", masked)
+	}
+	restored := RestoreBody(masked)
+	var back struct {
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(restored), &back); err != nil {
+		t.Fatalf("restored body is not valid JSON: %v\n%s", err, restored)
+	}
+	if back.Messages[0].Content != content {
+		t.Fatalf("restore lost the original content:\n%s", restored)
+	}
+}
+
+// A body with nothing to mask goes back byte for byte — no re-marshal, so
+// key order, spacing and escapes are untouched.
+func TestMaskBodyLeavesCleanBodyByteIdentical(t *testing.T) {
+	reset(t)
+	body, _ := json.Marshal(map[string]any{
+		"role": "user",
+		"text": "模板 {{name}} 和 <qq.com>，13 位时间戳 1730000000000，普通中文。",
+	})
+	if got := MaskBody(string(body)); got != string(body) {
+		t.Fatalf("clean body was rewritten:\n got %s\nwant %s", got, body)
+	}
+}
+
+// Numbers must survive a masked body's re-marshal digit for digit:
+// UseNumber carries them as json.Number, not float64.
+func TestMaskBodyPreservesLargeNumbers(t *testing.T) {
+	reset(t)
+	body := `{"snowflake_id":9007199254740993,"ratio":0.1,"content":"mail user@example.com"}`
+	masked := MaskBody(body)
+	if !strings.Contains(masked, "9007199254740993") {
+		t.Fatalf("large integer was rewritten by the re-marshal: %s", masked)
+	}
+	if !strings.Contains(masked, "0.1") {
+		t.Fatalf("float was rewritten by the re-marshal: %s", masked)
+	}
+	var probe map[string]any
+	if err := json.Unmarshal([]byte(masked), &probe); err != nil {
+		t.Fatalf("masked body is not valid JSON: %v", err)
+	}
+	if strings.Contains(masked, "user@example.com") {
+		t.Fatalf("email survived masking: %s", masked)
+	}
+}
+
+// A decoded string value that itself carries JSON text (a tool result
+// echoing `"password":"..."`) gets masked too — the old text-level pass
+// missed these behind the \" escapes.
+func TestMaskBodyMasksJSONInStrings(t *testing.T) {
+	reset(t)
+	inner := `{"password":"s3cr3tvalue","mail":"ops@example.com"}`
+	body, _ := json.Marshal(map[string]any{
+		"messages": []map[string]any{{"role": "tool", "content": inner}},
+	})
+	masked := MaskBody(string(body))
+	if strings.Contains(masked, "s3cr3tvalue") || strings.Contains(masked, "ops@example.com") {
+		t.Fatalf("secret inside a JSON-bearing string survived: %s", masked)
+	}
+	var probe map[string]any
+	if err := json.Unmarshal([]byte(masked), &probe); err != nil {
+		t.Fatalf("masked body is not valid JSON: %v", err)
+	}
+	restored := RestoreBody(masked)
+	var back map[string]any
+	if err := json.Unmarshal([]byte(restored), &back); err != nil {
+		t.Fatalf("restored body is not valid JSON: %v\n%s", err, restored)
+	}
+	msgs := back["messages"].([]any)
+	if msgs[0].(map[string]any)["content"].(string) != inner {
+		t.Fatalf("restore lost the inner JSON:\n%s", restored)
+	}
+}
+
+// A body that is not one JSON value falls back to text masking, which for
+// plain text is the value itself masked.
+func TestMaskBodyFallsBackToTextMasking(t *testing.T) {
+	reset(t)
+	v := "sk-proj-aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"
+	masked := MaskBody("授权头是 Bearer " + v + " 之类")
+	if strings.Contains(masked, v) {
+		t.Fatalf("non-JSON body was not masked: %s", masked)
+	}
+	if got := RestoreBody(masked); got != "授权头是 Bearer "+v+" 之类" {
+		t.Fatalf("restore lost the token: %s", got)
 	}
 }

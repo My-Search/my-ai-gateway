@@ -344,3 +344,161 @@ func TestMaskingStreamTemplateBracesUnharmed(t *testing.T) {
 		t.Fatalf("template text mangled: %q", got)
 	}
 }
+
+// 2026-11 事故回归（端到端）：content 含尖括号邮箱。旧的文本级脱敏把
+// Go 渲染出的 \u003cmail@host\u003e 吃掉 u003c，发给上游的 body 非法，
+// 上游报「请求体不是合法 JSON」。现在上游收到的 body 必须是合法 JSON、
+// 占位符在位，客户端拿回的仍是原文。
+func TestMaskingBracketEmailStaysValidJSON(t *testing.T) {
+	masking.Reset()
+	t.Cleanup(masking.Reset)
+
+	content := "作者行：zhuangjie <2119299531@qq.com>，抄送 <test@example.com>"
+	var upstreamSaw string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		upstreamSaw = string(b)
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(b, &body)
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": body.Messages[len(body.Messages)-1].Content}},
+			},
+		}
+		out, _ := json.Marshal(resp)
+		_, _ = w.Write(out)
+	}))
+	t.Cleanup(upstream.Close)
+
+	core := maskingSetup(t, upstream.URL)
+	core.MaskingEnabledFn = func() bool { return true }
+
+	ctx := context.Background()
+	raw := `{"model":"entry","messages":[{"role":"user","content":` + jsonStringFor(content) + `}]}`
+	req, err := relay.ParseRequest(raw, relay.ProtoOpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := core.RelayNonStream(ctx, req, "Bearer gw-key", "", raw)
+	if res.StatusCode != 200 {
+		t.Fatalf("status = %d body: %s", res.StatusCode, res.Body)
+	}
+
+	// 上游收到的必须是合法 JSON，占位符在位、原文不在。
+	var probe map[string]any
+	if err := json.Unmarshal([]byte(upstreamSaw), &probe); err != nil {
+		t.Fatalf("upstream body is not valid JSON: %v\n%s", err, upstreamSaw)
+	}
+	if strings.Contains(upstreamSaw, "2119299531@qq.com") || strings.Contains(upstreamSaw, "test@example.com") {
+		t.Fatalf("upstream received the email unmasked:\n%s", upstreamSaw)
+	}
+	if !strings.Contains(upstreamSaw, "{{EMAIL_") {
+		t.Fatalf("upstream body has no email placeholder:\n%s", upstreamSaw)
+	}
+	if strings.Contains(upstreamSaw, `\{{`) {
+		t.Fatalf("bare backslash before placeholder — escape eaten:\n%s", upstreamSaw)
+	}
+	// 客户端拿回原文（res.Body 是原始 JSON，比对解码后的 content）。
+	var clientResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(res.Body), &clientResp); err != nil {
+		t.Fatalf("client response is not valid JSON: %v\n%s", err, res.Body)
+	}
+	if got := clientResp.Choices[0].Message.Content; got != content {
+		t.Fatalf("client content = %q, want %q", got, content)
+	}
+}
+
+// 流式路径的同一事故回归：占位符经 SSE 分片回流的还原依赖
+// RestoreBody（原始 JSON 域，值按转义形态写回）+ RestoreText（解码域）。
+func TestMaskingBracketEmailStreamStaysValidJSON(t *testing.T) {
+	masking.Reset()
+	t.Cleanup(masking.Reset)
+
+	content := "联系 <user@example.com> 确认"
+	var upstreamSaw string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		upstreamSaw = string(b)
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(b, &body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, part := range splitAtPlaceholder(body.Messages[len(body.Messages)-1].Content) {
+			if part == "" {
+				continue
+			}
+			delta, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"delta": map[string]any{"content": part}}},
+			})
+			_, _ = w.Write([]byte("data: " + string(delta) + "\n\n"))
+			w.(http.Flusher).Flush()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	core := maskingSetup(t, upstream.URL)
+	core.MaskingEnabledFn = func() bool { return true }
+
+	ctx := context.Background()
+	raw := `{"model":"entry","messages":[{"role":"user","content":` + jsonStringFor(content) + `}],"stream":true}`
+	req, err := relay.ParseRequest(raw, relay.ProtoOpenAI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payloads []string
+	done := make(chan struct{})
+	go func() {
+		core.RelayStream(ctx, req, "Bearer gw-key", "", raw, false, relay.StreamSink{
+			OnEvent: func(_, data string) { payloads = append(payloads, data) },
+			OnError: func(error) {},
+		})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RelayStream did not return")
+	}
+
+	if err := json.Unmarshal([]byte(upstreamSaw), &map[string]any{}); err != nil {
+		// 流式 body 也是一次 JSON 值。
+		var probe struct {
+			Messages []json.RawMessage `json:"messages"`
+		}
+		if jerr := json.Unmarshal([]byte(upstreamSaw), &probe); jerr != nil {
+			t.Fatalf("upstream stream body is not valid JSON: %v\n%s", jerr, upstreamSaw)
+		}
+	}
+	if strings.Contains(upstreamSaw, "user@example.com") {
+		t.Fatalf("upstream received the email unmasked:\n%s", upstreamSaw)
+	}
+	if !strings.Contains(upstreamSaw, "{{EMAIL_") {
+		t.Fatalf("upstream body has no email placeholder:\n%s", upstreamSaw)
+	}
+	if got := collectStreamContent(t, payloads); got != content {
+		t.Fatalf("client stream content = %q, want %q", got, content)
+	}
+	for _, p := range payloads {
+		if strings.Contains(p, "{{") {
+			t.Fatalf("placeholder fragment survived in client payload:\n%s", p)
+		}
+	}
+}
+
+func jsonStringFor(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

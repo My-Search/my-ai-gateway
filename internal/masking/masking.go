@@ -14,6 +14,12 @@
 // The feature is toggled by the system configuration key masking_enabled
 // (default off); the relay reads the switch per request via the callback
 // wired in main.go and calls MaskBody / RestoreBody only while it is on.
+//
+// Masking runs on decoded string values, never on the JSON text itself: a
+// request body is parsed and every string value masked, so the rules can
+// neither corrupt JSON syntax nor miss a value hiding behind \uXXXX escapes.
+// Values are remembered decoded; responses take them back JSON-escaped
+// (RestoreBody, raw JSON text) or as-is (RestoreText, decoded text).
 package masking
 
 import (
@@ -22,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
+	"io"
 	"regexp"
 	"sort"
 	"strings"
@@ -245,12 +252,14 @@ func insideDigitRun(s string, ga, gz int) bool {
 func Restore(s string) string { return restore(s, false) }
 
 // RestoreText is Restore for already-decoded text — a parsed SSE event's
-// text field rather than raw JSON. The remembered values are stored as
-// they appear in the rendered request body, JSON-escaped, so they are
-// unescaped before going back into decoded text.
-func RestoreText(s string) string { return restore(s, true) }
+// text field rather than raw JSON. Values are remembered decoded, so they
+// go back exactly as they were masked.
+func RestoreText(s string) string { return restore(s, false) }
 
-func restore(s string, unescape bool) string {
+// restore swaps remembered values back into s. jsonMode is for raw JSON
+// text, where a value must go back in its JSON-escaped form to keep the
+// payload valid; decoded text takes the value as it was.
+func restore(s string, jsonMode bool) string {
 	mu.Lock()
 	n := len(values)
 	mu.Unlock()
@@ -271,8 +280,8 @@ func restore(s string, unescape bool) string {
 		if !ok {
 			continue
 		}
-		if unescape {
-			v = unescapeJSONValue(v)
+		if jsonMode {
+			v = escapeJSONValue(v)
 		}
 		b.WriteString(s[last:m[0]])
 		b.WriteString(v)
@@ -285,15 +294,15 @@ func restore(s string, unescape bool) string {
 	return b.String()
 }
 
-// unescapeJSONValue resolves the JSON string escapes (\n, \") of a value
-// remembered from a rendered request body. A value that does not unescape
-// goes back as it is.
-func unescapeJSONValue(v string) string {
-	var u string
-	if err := json.Unmarshal([]byte(`"`+v+`"`), &u); err != nil {
+// escapeJSONValue renders v as the inside of a JSON string (Marshal minus
+// the surrounding quotes), so a value remembered from a decoded string can
+// go back into raw JSON text keeping the payload valid.
+func escapeJSONValue(v string) string {
+	b, err := json.Marshal(v)
+	if err != nil {
 		return v
 	}
-	return u
+	return string(b[1 : len(b)-1])
 }
 
 // Active says the store holds values, so a response may still carry
@@ -330,13 +339,86 @@ func PendingPrefix(s string) int {
 
 // MaskBody masks a whole upstream request body (the gateway's rendered JSON,
 // or a passthrough body such as embeddings').
-func MaskBody(body string) string { return Mask(body) }
+//
+// The rules run on decoded string values only, never on the JSON text:
+// a value is found after the JSON escapes are resolved, so a match can no
+// longer start inside a \uXXXX sequence and leave a bare backslash behind
+// (the 2026-11 incident: Go renders <mail@host> as \u003c...\u003e and the
+// EMAIL rule ate the u003c, sending the upstream invalid JSON). A body with
+// nothing to mask goes back byte for byte; only a masked one is re-marshaled.
+func MaskBody(body string) string {
+	if out, ok := maskJSONValues(body); ok {
+		return out
+	}
+	// Not one JSON value (never expected of the gateway's own render, kept
+	// for odd passthrough): text masking as before, syntax risk and all.
+	return Mask(body)
+}
 
-// RestoreBody puts the values back in an upstream response body. Values are
-// remembered as they appear in the rendered request body — JSON-escaped
-// where JSON escapes them — so what is put back keeps the payload it goes
-// into valid.
-func RestoreBody(body string) string { return Restore(body) }
+// maskJSONValues parses body, masks every string value and re-marshals.
+// ok is false when body is not exactly one JSON value, telling the caller
+// to fall back to text masking. An unaffected body keeps its exact bytes —
+// a re-marshal would only reorder keys and re-escape characters — and
+// numbers ride along as json.Number so a masked body keeps their digits.
+func maskJSONValues(body string) (string, bool) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return "", false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return "", false
+	}
+	masked, changed := maskStrings(root)
+	if !changed {
+		return body, true
+	}
+	out, err := json.Marshal(masked)
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
+}
+
+// maskStrings walks a decoded JSON tree and masks every string value,
+// reporting whether anything changed. Object keys are left alone: masking
+// a key would rename the field.
+func maskStrings(v any) (any, bool) {
+	switch t := v.(type) {
+	case string:
+		m := Mask(t)
+		return m, m != t
+	case map[string]any:
+		changed := false
+		for k, sv := range t {
+			nv, c := maskStrings(sv)
+			if c {
+				t[k] = nv
+				changed = true
+			}
+		}
+		return t, changed
+	case []any:
+		changed := false
+		for i, sv := range t {
+			nv, c := maskStrings(sv)
+			if c {
+				t[i] = nv
+				changed = true
+			}
+		}
+		return t, changed
+	default:
+		return v, false
+	}
+}
+
+// RestoreBody puts the values back in an upstream response body (raw JSON
+// text): each remembered value goes back in its JSON-escaped form, so the
+// payload it lands in stays valid.
+func RestoreBody(body string) string { return restore(body, true) }
 
 // Reset drops every remembered value and the key; for tests.
 func Reset() {
