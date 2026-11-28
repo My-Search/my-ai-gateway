@@ -1,5 +1,5 @@
-﻿import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+﻿import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { mount, flushPromises, DOMWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import type { ModelChannelRel, ModelGroupRel } from '@/api/model'
 
@@ -379,12 +379,24 @@ describe('入口模型关联页 - 添加栏（类型下拉 + 过滤选择）', (
     removeRuleRelMock.mockResolvedValue({ data: { success: true } })
   })
 
+  afterEach(() => {
+    // 本 describe 不逐个卸载 wrapper：上个小节遗留实例的 Teleport 面板节点
+    // 会残留在 body 上，污染下个测试的全局 dropdown 查询，这里统一清掉
+    document.body.innerHTML = ''
+  })
+
+  /** 下拉面板 Teleport 到 body：选项与空态提示都挂在全局，组件容器内已不存在 */
+  function dropdownItems(): DOMWrapper<Element>[] {
+    return Array.from(document.body.querySelectorAll('.searchable-select-dropdown li'))
+      .map(el => new DOMWrapper(el))
+  }
+
   async function pickCandidate(wrapper: ReturnType<typeof mount>, filter: string, label: string) {
     const sel = wrapper.findComponent(SearchableSelect)
     const input = sel.find('input.form-control')
     await input.setValue(filter)
     await input.trigger('focus')
-    const opt = sel.findAll('li').find(li => li.text().includes(label))
+    const opt = dropdownItems().find(li => li.text().includes(label))
     expect(opt, `候选「${label}」应出现在过滤结果中`).toBeTruthy()
     await opt!.trigger('mousedown')
   }
@@ -431,22 +443,22 @@ describe('入口模型关联页 - 添加栏（类型下拉 + 过滤选择）', (
     // 正则：/AI|人工智能/ 只命中渠道名含 AI 的行
     await input.setValue('/AI|人工智能/')
     await flushPromises()
-    let labels = sel.findAll('li').map(li => li.text())
+    let labels = dropdownItems().map(li => li.text())
     expect(labels.join('|')).not.toContain('glm-4.6')
     expect(labels.join('|')).toContain('deepseek-v3')
 
     // 混合：正则 + 普通词同时命中
     await input.setValue('/AI|人工智能/ deepseek')
     await flushPromises()
-    labels = sel.findAll('li').map(li => li.text())
+    labels = dropdownItems().map(li => li.text())
     expect(labels.length).toBe(1)
     expect(labels[0]).toContain('deepseek-v3')
 
-    // 非法正则：无候选且显示错误提示
+    // 非法正则：无候选且显示错误提示（空态同样 Teleport 到 body）
     await input.setValue('/[a-/')
     await flushPromises()
-    expect(sel.findAll('li').length).toBe(0)
-    expect(sel.text()).toContain('正则表达式无效')
+    expect(dropdownItems().length).toBe(0)
+    expect(document.body.textContent).toContain('正则表达式无效')
   })
 
   it('切到入口模型类型：按需加载候选，添加走 aggregateRels 快照聚合', async () => {

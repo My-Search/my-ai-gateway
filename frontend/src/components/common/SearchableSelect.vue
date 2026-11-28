@@ -24,25 +24,37 @@
       />
       <span v-if="isOpen" class="dropdown-arrow">▼</span>
     </div>
-    <ul v-if="isOpen && filteredOptions.length" class="searchable-select-dropdown">
-      <li
-        v-for="option in filteredOptions"
-        :key="option.value"
-        :class="{ active: isSelected(option.value), checked: isSelected(option.value) }"
-        @mousedown.prevent="onOptionClick(option)"
+    <Teleport to="body">
+      <ul
+        v-if="isOpen && filteredOptions.length"
+        ref="dropdownElRef"
+        class="searchable-select-dropdown"
+        :style="dropdownStyle"
       >
-        <span v-if="multiple" class="checkbox-icon">{{ isSelected(option.value) ? '☑' : '☐' }}</span>
-        {{ option.label }}
-      </li>
-    </ul>
-    <div v-if="isOpen && !filteredOptions.length" class="searchable-select-empty">
-      {{ filterError ? t('common.filterInvalidRegex') : t('common.noMatch') }}
-    </div>
+        <li
+          v-for="option in filteredOptions"
+          :key="option.value"
+          :class="{ active: isSelected(option.value), checked: isSelected(option.value) }"
+          @mousedown.prevent="onOptionClick(option)"
+        >
+          <span v-if="multiple" class="checkbox-icon">{{ isSelected(option.value) ? '☑' : '☐' }}</span>
+          {{ option.label }}
+        </li>
+      </ul>
+      <div
+        v-if="isOpen && !filteredOptions.length"
+        ref="dropdownElRef"
+        class="searchable-select-empty"
+        :style="dropdownStyle"
+      >
+        {{ filterError ? t('common.filterInvalidRegex') : t('common.noMatch') }}
+      </div>
+    </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useI18n } from '@/composables/useI18n'
 import { matchFilter, parseFilter } from '@/utils/filterMatch'
 
@@ -72,6 +84,46 @@ const emit = defineEmits<{
 const searchText = ref('')
 const isOpen = ref(false)
 const containerRef = ref<HTMLElement | null>(null)
+// 下拉面板 Teleport 到 body 用 fixed 定位：嵌入卡片（overflow:hidden）等容器时
+// 不再被祖先裁剪；打开时按输入框实时定位，滚动/窗口缩放跟随。
+const dropdownElRef = ref<HTMLElement | null>(null)
+const dropdownStyle = ref<Record<string, string>>({})
+
+function positionDropdown() {
+  const rect = containerRef.value?.getBoundingClientRect()
+  if (!rect) return
+  const width = Math.max(props.dropdownWidth, rect.width)
+  const style: Record<string, string> = {
+    // 水平与输入框左对齐，靠右放不下时往回收，至少留 8px 边距
+    left: `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`,
+    minWidth: `${props.dropdownWidth}px`,
+  }
+  // 窄屏：与输入框同宽，避免横向溢出视口（可选调用：无 matchMedia 的环境按桌面处理）
+  if (window.matchMedia?.('(max-width: 768px)').matches) {
+    style.minWidth = `${rect.width}px`
+    style.width = `${rect.width}px`
+  }
+  // 垂直：默认贴在输入框下方；下方放不下且上方更宽敞时翻转到上方
+  const height = dropdownElRef.value?.offsetHeight || 300
+  const spaceBelow = window.innerHeight - rect.bottom
+  const spaceAbove = rect.top
+  style.top = spaceBelow < height + 8 && spaceAbove > spaceBelow
+    ? `${Math.max(8, rect.top - height - 4)}px`
+    : `${rect.bottom + 4}px`
+  dropdownStyle.value = style
+}
+
+function repositionIfOpen() {
+  if (isOpen.value) positionDropdown()
+}
+
+watch(isOpen, async (open) => {
+  if (!open) return
+  positionDropdown()
+  await nextTick()
+  // 面板渲染后按实际高度修正翻转判断
+  positionDropdown()
+})
 
 // 多选模式下已选数量
 const selectedCount = computed(() => {
@@ -89,6 +141,11 @@ const filterError = computed(() => (searchText.value.trim() ? parseFilter(search
 const filteredOptions = computed(() => {
   if (!searchText.value.trim()) return props.options
   return props.options.filter(opt => matchFilter(searchText.value, opt.label))
+})
+
+// 过滤结果变化会改变面板高度，渲染后再校正位置
+watch(filteredOptions, () => {
+  if (isOpen.value) void nextTick(positionDropdown)
 })
 
 // 判断选项是否被选中
@@ -157,17 +214,23 @@ function onBlur() {
 }
 
 function handleClickOutside(e: MouseEvent) {
-  if (containerRef.value && !containerRef.value.contains(e.target as Node)) {
-    isOpen.value = false
-  }
+  const target = e.target as Node
+  // Teleport 后面板挂在 body 上，点击选项/滚动条也算组件内部
+  if (containerRef.value?.contains(target)) return
+  if (dropdownElRef.value?.contains(target)) return
+  isOpen.value = false
 }
 
 onMounted(() => {
   document.addEventListener('click', handleClickOutside)
+  window.addEventListener('resize', repositionIfOpen)
+  document.addEventListener('scroll', repositionIfOpen, true)
 })
 
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside)
+  window.removeEventListener('resize', repositionIfOpen)
+  document.removeEventListener('scroll', repositionIfOpen, true)
 })
 </script>
 
@@ -199,11 +262,11 @@ onUnmounted(() => {
   pointer-events: none;
 }
 
+/* 面板 Teleport 到 body：fixed 定位由 positionDropdown() 写入内联 left/top/min-width，
+   层级盖过 Dialog(10000) 以便未来在弹框内使用时可见，低于 Toast(11000) */
 .searchable-select-dropdown {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  margin: 4px 0 0 0;
+  position: fixed;
+  margin: 0;
   padding: 0;
   list-style: none;
   background: var(--bg-secondary);
@@ -211,9 +274,8 @@ onUnmounted(() => {
   border-radius: 6px;
   max-height: 300px;
   overflow-y: auto;
-  z-index: 100;
+  z-index: 10100;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-  min-width: v-bind(dropdownWidth + 'px');
   max-width: calc(100vw - 32px);
 }
 
@@ -245,11 +307,7 @@ onUnmounted(() => {
 }
 
 .searchable-select-empty {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  right: 0;
-  margin: 4px 0 0 0;
+  position: fixed;
   padding: 12px;
   background: var(--bg-secondary);
   border: 1px solid var(--border-color);
@@ -257,20 +315,14 @@ onUnmounted(() => {
   text-align: center;
   color: var(--text-muted, #888);
   font-size: 14px;
-  z-index: 100;
+  z-index: 10100;
 }
 
-/* 移动端：下拉宽度受视口约束。
-   min-width（内联 dropdownWidth）会在窄屏下优先于 max-width 生效导致横向溢出，
-   故窄屏直接改为受视口限制；输入框取消 300px 上限，占满整行便于触控 */
+/* 窄屏：输入框取消 300px 上限，占满整行便于触控；
+   面板宽度由 positionDropdown() 按输入框同宽写入内联样式，此处无需再覆盖 */
 @media (max-width: 768px) {
   .searchable-select {
     max-width: 100%;
-  }
-  .searchable-select-dropdown {
-    min-width: 0;
-    width: 100%;
-    max-width: calc(100vw - 32px);
   }
 }
 </style>
