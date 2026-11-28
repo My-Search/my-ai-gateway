@@ -360,6 +360,22 @@ func registerChannelRoutes(g *gin.RouterGroup, d Deps) {
 			Set("removed", removed))
 	})
 
+	// GET /admin/api/channels/{id}/favicon —— 渠道站点的真实图标，列表头像展示用；
+	// <img> 标签带不了请求头，前端凭 ?token= 查询参数通过 AdminAuth
+	g.GET("/channels/:id/favicon", func(c *gin.Context) {
+		id, ok := pathID(c, "id")
+		if !ok {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		chRow, err := d.Store.QueryOne(c.Request.Context(), "SELECT base_url FROM channels WHERE id = ?", id)
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		serveChannelFavicon(c, chRow.Str("base_url"))
+	})
+
 	// GET /admin/api/channels/fetch-models?baseUrl=...&apiKey=...&channelType=...&modelsUrl=...
 	g.GET("/channels/fetch-models", func(c *gin.Context) {
 		baseURL := strings.TrimSpace(c.Query("baseUrl"))

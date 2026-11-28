@@ -7,6 +7,7 @@ export {}
 
 declare module 'vue' {
   export interface GlobalComponents {
+    ChannelFavicon: typeof import('./components/common/ChannelFavicon.vue')['default']
     ChatPlayground: typeof import('./components/chat/ChatPlayground.vue')['default']
     ConfigField: typeof import('./components/common/ConfigField.vue')['default']
     ConfigSection: typeof import('./components/common/ConfigSection.vue')['default']
