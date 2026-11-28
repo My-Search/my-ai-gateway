@@ -98,6 +98,7 @@
     <div class="mobile-card-list">
       <div v-for="ch in channels" :key="'m-' + ch.id" class="mobile-card">
         <div class="mobile-card-header">
+          <ChannelFavicon :channel-id="ch.id ?? 0" :name="ch.name" />
           <strong class="mobile-card-title">
             <router-link :to="`/admin/channel/models/${ch.id}`" class="channel-name-link">{{ ch.name }}</router-link>
           </strong>
