@@ -925,12 +925,12 @@ export default {
   'model.rels.ruleHint': '普通词用空格分隔，需同时包含；/…/ 包裹正则表达式，默认忽略大小写；两者可组合使用（混合匹配）。',
   'model.rels.ruleSyntaxTitle': '匹配规则写法示例',
   'model.rels.ruleSyntaxPlain': '普通匹配：空格分多个词，需同时包含（不区分大小写）',
-  'model.rels.ruleSyntaxPlainHit': '例如命中：deepseek-v4.1-flash (workbuddy)',
+  'model.rels.ruleSyntaxPlainHit': '例如命中：deepseek-v4.1-flash',
   'model.rels.ruleSyntaxRegex': '正则匹配：斜杠包裹表达式，默认忽略大小写',
-  'model.rels.ruleSyntaxRegexHit': '例如命中：gpt-4o (openai)、claude-3-5-sonnet (anthropic)',
-  'model.rels.ruleSyntaxMixed': '混合匹配：正则段与普通词同时命中（这里用渠道名正则筛选 deepseek 系列）',
-  'model.rels.ruleSyntaxMixedHit': '例如命中：deepseek-v4.1-flash (workbuddy)、deepseek-v4.1-flash (trae)',
-  'model.rels.ruleSyntaxNote': '匹配对象为「模型名 (渠道名)」，可按模型名或渠道名筛选（示例里的 workbuddy/trae 是渠道名）。正则内的 / 写成 \\/，也可写 /…/i 等标记。成员在保存时物化并随渠道模型更新自动同步，新增渠道模型会自动加入。',
+  'model.rels.ruleSyntaxRegexHit': '例如命中：gpt-4o、claude-3-5-sonnet',
+  'model.rels.ruleSyntaxMixed': '混合匹配：正则段与普通词同时命中（这里用版本号正则筛 deepseek 系列）',
+  'model.rels.ruleSyntaxMixedHit': '例如命中：deepseek-v4.1-flash',
+  'model.rels.ruleSyntaxNote': '匹配对象只有模型名，渠道名不参与匹配；要区分同名模型请用「渠道范围」限定。正则内的 / 写成 \\/，也可写 /…/i 等标记。成员在保存时物化并随渠道模型更新自动同步，新增渠道模型会自动加入。',
 
   /* ========== Config shell (方案配置) ========== */
   'cfg.nav': '配置分区',

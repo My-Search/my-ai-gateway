@@ -86,8 +86,8 @@ func syncGroup(ctx context.Context, st *store.Store, groupID int64, pattern stri
 	}
 
 	// 候选：启用的渠道模型 + 启用渠道（指定渠道范围时再按渠道过滤），
-	// 匹配文本与前端/路由一致（模型名 (渠道名)）。
-	query := `SELECT cm.id, cm.model_name, c.name AS channel_name
+	// 匹配对象只有模型名，渠道名不参与匹配（区分同名模型用渠道范围）。
+	query := `SELECT cm.id, cm.model_name
 			   FROM channel_models cm
 			   JOIN channels c ON c.id = cm.channel_id
 			  WHERE cm.enabled = 1 AND c.enabled = 1`
@@ -105,7 +105,7 @@ func syncGroup(ctx context.Context, st *store.Store, groupID int64, pattern stri
 	matched := make(map[int64]bool, len(cands))
 	var matchedIDs []int64
 	for _, r := range cands {
-		if expr.Match(rulefilter.MatchText(r.Str("model_name"), r.Str("channel_name"))) {
+		if expr.Match(r.Str("model_name")) {
 			id := r.I64("id", 0)
 			if !matched[id] {
 				matched[id] = true

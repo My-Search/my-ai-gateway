@@ -131,6 +131,19 @@ func TestSyncAllMaterializesMembers(t *testing.T) {
 			t.Fatal("non-matching model joined the dynamic group")
 		}
 	}
+
+	// 渠道名不参与匹配：按渠道名写的规则不命中任何模型（区分同名模型用渠道范围）。
+	chanGroup, err := st.Insert(ctx,
+		"INSERT INTO model_groups (name, type, pattern, strategy) VALUES ('chan', 'rule', 'workbuddy', 'failover')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncAll(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if got := memberOrder(t, st, chanGroup); len(got) != 0 {
+		t.Fatalf("members with channel-name pattern = %v, want empty", got)
+	}
 }
 
 // TestSyncOneGuards 覆盖 SyncOne 的守卫：手动小组 / 禁用的动态小组 / 表达式为空

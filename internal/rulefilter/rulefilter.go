@@ -107,12 +107,6 @@ func (e *Expr) Match(text string) bool {
 	return true
 }
 
-// MatchText 是渠道模型在「规则匹配」中的求值文本：与前端候选标签一致，
-// 同时包含模型名与渠道名，因此规则既可以按模型名也能按渠道名筛选。
-func MatchText(modelName, channelName string) string {
-	return modelName + " (" + channelName + ")"
-}
-
 // Validate 校验表达式可编译且非空（空规则会匹配所有渠道模型，视为无效配置）。
 func Validate(expr string) error {
 	if strings.TrimSpace(expr) == "" {

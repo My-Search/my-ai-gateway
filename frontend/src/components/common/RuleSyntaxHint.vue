@@ -25,8 +25,8 @@
 <script setup lang="ts">
 /**
  * 匹配规则写法提示：疑问图标 + 点击展开的示例气泡。
- * 示例按实际渠道配置里的「模型名 (渠道名)」来写，避免用户照抄后匹配不到任何模型。
- * 用在入口模型关联页的「规则匹配」添加栏与规则编辑弹框。
+ * 匹配对象只有模型名（渠道名不参与匹配），示例按模型名来写，避免用户照抄后匹配不到任何模型。
+ * 用在小组编辑表单的「匹配规则」输入框旁。
  */
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { useI18n } from '@/composables/useI18n'
@@ -47,7 +47,7 @@ const examples = computed(() => [
     hit: t('model.rels.ruleSyntaxRegexHit')
   },
   {
-    expr: '/workbuddy|trae/ deepseek',
+    expr: '/v4/ deepseek',
     desc: t('model.rels.ruleSyntaxMixed'),
     hit: t('model.rels.ruleSyntaxMixedHit')
   }

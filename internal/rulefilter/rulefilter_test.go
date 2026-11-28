@@ -71,19 +71,20 @@ func TestCompileFlagsAndEscapes(t *testing.T) {
 	}
 }
 
-func TestValidateAndMatchText(t *testing.T) {
+func TestValidateAndMatch(t *testing.T) {
 	if err := Validate("   "); err == nil {
 		t.Error("blank expression should be rejected")
 	}
 	if err := Validate("glm"); err != nil {
 		t.Errorf("valid expression rejected: %v", err)
 	}
-	text := MatchText("glm-4.6", "ch-alpha")
-	if text != "glm-4.6 (ch-alpha)" {
-		t.Errorf("MatchText = %q", text)
+	// 匹配对象只有模型名：渠道名不参与求值，按渠道名写的规则不应命中。
+	expr, _ := Compile("glm")
+	if !expr.Match("glm-4.6") {
+		t.Error("rule should match model name")
 	}
-	expr, _ := Compile("alpha")
-	if !expr.Match(text) {
-		t.Error("rule should match channel name too")
+	expr, _ = Compile("ch-alpha")
+	if expr.Match("glm-4.6") {
+		t.Error("channel name must not participate in matching")
 	}
 }

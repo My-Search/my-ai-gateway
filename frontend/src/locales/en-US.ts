@@ -925,12 +925,12 @@ export default {
   'model.rels.ruleHint': 'Space-separated plain words must all appear; /…/ wraps a regular expression (case-insensitive by default); the two can be combined.',
   'model.rels.ruleSyntaxTitle': 'Rule syntax examples',
   'model.rels.ruleSyntaxPlain': 'Plain match: space-separated words, all must appear (case-insensitive)',
-  'model.rels.ruleSyntaxPlainHit': 'Matches e.g.: deepseek-v4.1-flash (workbuddy)',
+  'model.rels.ruleSyntaxPlainHit': 'Matches e.g.: deepseek-v4.1-flash',
   'model.rels.ruleSyntaxRegex': 'Regex match: wrapped in slashes, case-insensitive by default',
-  'model.rels.ruleSyntaxRegexHit': 'Matches e.g.: gpt-4o (openai), claude-3-5-sonnet (anthropic)',
-  'model.rels.ruleSyntaxMixed': 'Mixed match: both the regex and the plain word must match (here the regex filters channel names for DeepSeek models)',
-  'model.rels.ruleSyntaxMixedHit': 'Matches e.g.: deepseek-v4.1-flash (workbuddy), deepseek-v4.1-flash (trae)',
-  'model.rels.ruleSyntaxNote': 'The match target is "model name (channel name)", so you can filter by either (workbuddy/trae above are channel names). Write a slash inside a regex as \\/; flags like /…/i are supported. Members are materialized on save and re-synced when channel models change, so newly added channel models join automatically.',
+  'model.rels.ruleSyntaxRegexHit': 'Matches e.g.: gpt-4o, claude-3-5-sonnet',
+  'model.rels.ruleSyntaxMixed': 'Mixed match: both the regex and the plain word must match (here the regex filters DeepSeek models by version)',
+  'model.rels.ruleSyntaxMixedHit': 'Matches e.g.: deepseek-v4.1-flash',
+  'model.rels.ruleSyntaxNote': 'The match target is the model name only; channel names do not participate in matching. Use the channel scope to tell same-named models apart. Write a slash inside a regex as \\/; flags like /…/i are supported. Members are materialized on save and re-synced when channel models change, so newly added channel models join automatically.',
 
   /* ========== Config shell ========== */
   'cfg.nav': 'Sections',

@@ -16,11 +16,11 @@ describe('RuleSyntaxHint', () => {
     await wrapper.find('.rule-syntax-trigger').trigger('click')
     const pop = wrapper.find('.rule-syntax-pop')
     expect(pop.exists()).toBe(true)
-    // 示例贴合实际渠道配置：真实模型名/渠道名，且每条都给出命中样例
+    // 示例贴合实际模型名（匹配只看模型名，渠道名不参与），且每条都给出命中样例
     expect(pop.text()).toContain('deepseek flash')
     expect(pop.text()).toContain('/gpt-4o|claude/')
-    expect(pop.text()).toContain('/workbuddy|trae/ deepseek')
-    expect(pop.text()).toContain('deepseek-v4.1-flash (workbuddy)')
+    expect(pop.text()).toContain('/v4/ deepseek')
+    expect(pop.text()).toContain('deepseek-v4.1-flash')
     expect(wrapper.find('.rule-syntax-trigger').attributes('aria-expanded')).toBe('true')
     wrapper.unmount()
   })
