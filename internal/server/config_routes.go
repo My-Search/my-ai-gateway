@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,6 +19,27 @@ import (
 	"github.com/my-search/my-ai-gateway/internal/jtime"
 	"github.com/my-search/my-ai-gateway/internal/store"
 )
+
+// systemConfigKeys is the set of keys PUT /admin/api/config/system may store.
+// Anything else is rejected instead of being written into admin_config, so the
+// endpoint cannot be used to persist arbitrary rows.
+var systemConfigKeys = map[string]bool{
+	"log_retention_days":                     true,
+	"log_cleanup_enabled":                    true,
+	"request_body_ttl_hours":                 true,
+	"retry_fail_ttl_hours":                   true,
+	"request_data_save_level":                true,
+	"timeout_min_seconds":                    true,
+	"timeout_max_seconds":                    true,
+	"circuit_breaker_probe_interval_minutes": true,
+	"circuit_breaker_probe_throttle_seconds": true,
+	"channel_model_refresh_interval_minutes": true,
+	"models_dev_enabled":                     true,
+	"models_dev_file":                        true,
+	"models_dev_source_url":                  true,
+	"models_dev_refresh_interval_minutes":    true,
+	"masking_enabled":                        true,
+}
 
 var allowedImageExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true,
@@ -39,6 +61,14 @@ func registerConfigRoutes(g *gin.RouterGroup, d Deps) {
 		if err := c.ShouldBindJSON(&body); err != nil {
 			httpx.OK(c, failureEnvelope("请求参数错误"))
 			return
+		}
+
+		// Only the system-config keys may be written through this endpoint.
+		for k := range body {
+			if !systemConfigKeys[k] {
+				httpx.OK(c, failureEnvelope("未知的配置项："+k))
+				return
+			}
 		}
 
 		// Validate keys
@@ -100,6 +130,13 @@ func registerConfigRoutes(g *gin.RouterGroup, d Deps) {
 						return
 					}
 				}
+			case "circuit_breaker_probe_interval_minutes":
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 1 || n > 1440 {
+					httpx.OK(c, failureEnvelope("熔断探测间隔必须在 1-1440 分钟之间"))
+					return
+				}
+				body[k] = strconv.Itoa(n)
 			case "circuit_breaker_probe_throttle_seconds":
 				f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 				if err != nil || f < 0 || f > 30 {
@@ -124,15 +161,29 @@ func registerConfigRoutes(g *gin.RouterGroup, d Deps) {
 					return
 				}
 			case "models_dev_file":
-				if strings.TrimSpace(v) == "" {
+				p := strings.TrimSpace(v)
+				if p == "" {
 					httpx.OK(c, failureEnvelope("models.dev 数据文件路径不能为空"))
 					return
 				}
+				if _, err := ResolveCatalogPath(p); err != nil {
+					httpx.OK(c, failureEnvelope(err.Error()))
+					return
+				}
+				body[k] = p
 			case "models_dev_source_url":
-				if strings.TrimSpace(v) == "" {
+				u := strings.TrimSpace(v)
+				if u == "" {
 					httpx.OK(c, failureEnvelope("models.dev 下载地址不能为空"))
 					return
 				}
+				parsed, err := url.Parse(u)
+				if err != nil || parsed.Host == "" ||
+					(parsed.Scheme != "http" && parsed.Scheme != "https") {
+					httpx.OK(c, failureEnvelope("models.dev 下载地址必须是 http/https 绝对地址"))
+					return
+				}
+				body[k] = u
 			case "models_dev_refresh_interval_minutes":
 				n, err := strconv.Atoi(v)
 				if err != nil || n < 1 || n > 1440 {

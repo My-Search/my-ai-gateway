@@ -243,7 +243,11 @@ func registerMultiModalRoutes(g *gin.RouterGroup, d Deps) {
 	// POST /admin/api/models-dev/reload — re-read the local file (no download)
 	g.POST("/models-dev/reload", func(c *gin.Context) {
 		ctx := c.Request.Context()
-		path := d.Config.GetValue(ctx, service.KeyModelsDevFile, "data/models.json")
+		path, err := ResolveCatalogPath(d.Config.GetValue(ctx, service.KeyModelsDevFile, DefaultCatalogPath))
+		if err != nil {
+			httpx.OK(c, failureEnvelope(err.Error()))
+			return
+		}
 		channelload.SetCatalogPath(path)
 		n := channelload.ReloadCatalog()
 		channelload.InvalidateRuleCache()
@@ -254,7 +258,11 @@ func registerMultiModalRoutes(g *gin.RouterGroup, d Deps) {
 	// POST /admin/api/models-dev/refresh — download into the local file, then reload
 	g.POST("/models-dev/refresh", func(c *gin.Context) {
 		ctx := c.Request.Context()
-		path := d.Config.GetValue(ctx, service.KeyModelsDevFile, "data/models.json")
+		path, err := ResolveCatalogPath(d.Config.GetValue(ctx, service.KeyModelsDevFile, DefaultCatalogPath))
+		if err != nil {
+			httpx.OK(c, failureEnvelope(err.Error()))
+			return
+		}
 		url := strings.TrimSpace(d.Config.GetValue(ctx, service.KeyModelsDevSourceURL, "https://models.dev/models.json"))
 		usedURL, n, err := channelload.DownloadCatalogWithFallback(url, path)
 		if err != nil {

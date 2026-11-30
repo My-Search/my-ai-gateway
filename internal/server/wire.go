@@ -325,7 +325,19 @@ func StartBackgroundTasks(core *relay.RelayCore, st *store.Store, cfgSvc *servic
 	// Load the models.dev baseline and apply the rules once, before any request
 	// can be served: the relay reads channel_models.input/context_length, which
 	// are derived from that data plus the model config rules.
-	channelload.SetCatalogPath(cfgSvc.GetValue(ctx, service.KeyModelsDevFile, "data/models.json"))
+	catalogPath, err := ResolveCatalogPath(cfgSvc.GetValue(ctx, service.KeyModelsDevFile, DefaultCatalogPath))
+	if err != nil {
+		slog.Warn("models.dev 数据文件路径非法，改用默认路径", "error", err)
+		catalogPath = DefaultCatalogPath
+		// Repair the stored value so scheduled refreshes and the settings page
+		// stop carrying a path the process refuses to write.
+		if uerr := cfgSvc.UpdateSystemConfig(ctx, map[string]string{service.KeyModelsDevFile: DefaultCatalogPath}); uerr != nil {
+			slog.Warn("回写默认 models.dev 数据文件路径失败", "error", uerr)
+		} else {
+			slog.Info("已把 models.dev 数据文件路径重置为默认值", "path", DefaultCatalogPath)
+		}
+	}
+	channelload.SetCatalogPath(catalogPath)
 	channelload.ReloadCatalog()
 	channelload.InvalidateRuleCache()
 	channelload.ReapplyAllRules(ctx, st)
@@ -459,7 +471,14 @@ func refreshAutoChannels(ctx context.Context, st *store.Store) {
 // A failed download keeps the existing file so routing never loses baseline data
 // because of a transient network error.
 func refreshModelsDevFile(ctx context.Context, st *store.Store, cfgSvc *service.ConfigService) {
-	path := cfgSvc.GetValue(ctx, service.KeyModelsDevFile, "data/models.json")
+	path, pathErr := ResolveCatalogPath(cfgSvc.GetValue(ctx, service.KeyModelsDevFile, DefaultCatalogPath))
+	if pathErr != nil {
+		// A path outside the data directory must never reach os.WriteFile, even
+		// when it was stored before this validation existed.
+		slog.Warn("models.dev 数据文件路径非法，跳过本次更新", "error", pathErr)
+		channelload.SetCatalogError(pathErr.Error())
+		return
+	}
 	url := strings.TrimSpace(cfgSvc.GetValue(ctx, service.KeyModelsDevSourceURL, "https://models.dev/models.json"))
 
 	before := channelload.CatalogStatus()
