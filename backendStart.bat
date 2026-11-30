@@ -13,7 +13,8 @@ title My AI Gateway Backend
 :: Default environment variables (may be overridden externally)
 if "%MAG_PORT%"=="" set MAG_PORT=1399
 if "%MAG_DB_PATH%"=="" set MAG_DB_PATH=data\gateway.db
-if "%APP_JWT_SECRET%"=="" set APP_JWT_SECRET=my-ai-gateway-jwt-secret-key-2024-change-in-production
+:: APP_JWT_SECRET 留空时程序会自动生成随机密钥并保存到 data\jwt_secret，
+:: 不再使用代码里的公开默认值（那会让任何人伪造管理员令牌）。
 
 echo ====================================
 echo   My AI Gateway - Backend

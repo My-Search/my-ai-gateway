@@ -18,8 +18,10 @@ const (
 	// The compose file bind-mounts ./data -> /app/data, so this survives rebuilds.
 	DefaultDBPath = "data/gateway.db"
 
-	// DefaultJWTSecret matches app.jwt.secret fallback. It is intentionally the
-	// same string as the Java version so existing tokens keep verifying.
+	// DefaultJWTSecret is the value the Java build shipped as the app.jwt.secret
+	// fallback. It is no longer used for signing: it is public, so anyone able to
+	// read this repository could forge admin tokens. It is kept only so startup
+	// can detect the legacy value and replace it (see resolveJWTSecret).
 	DefaultJWTSecret = "my-ai-gateway-jwt-secret-key-2024-change-in-production"
 
 	// DefaultJWTExpirationMs matches app.jwt.expiration (365 days).
@@ -47,7 +49,7 @@ func Load() *Config {
 	c := &Config{
 		Port:          DefaultPort,
 		DBPath:        DefaultDBPath,
-		JWTSecret:     DefaultJWTSecret,
+		JWTSecret:     "",
 		JWTExpiration: DefaultJWTExpirationMs,
 		UploadDir:     "data/uploads",
 	}

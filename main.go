@@ -32,6 +32,12 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
 	cfg := config.Load()
+	secret, err := resolveJWTSecret(cfg)
+	if err != nil {
+		slog.Error("JWT 密钥初始化失败", "error", err)
+		os.Exit(1)
+	}
+	cfg.JWTSecret = secret
 	validateSecret(cfg.JWTSecret)
 
 	conn, err := db.Open(cfg.DBPath)
