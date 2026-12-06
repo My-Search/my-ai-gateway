@@ -341,15 +341,23 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 					  GROUP BY r.gateway_api_key_id ORDER BY requests DESC LIMIT 10`,
 					jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
 
+				// 渠道排行要带渠道 id，前端才能按 id 取站点 favicon（request_logs
+				// 只存渠道名）。渠道数量有限，一次全量取名称→id 映射。
+				chIDRows, _ := d.Store.QueryReadOnly(qctx, `SELECT id, name FROM channels`)
+				chIDByName := make(map[string]int64, len(chIDRows))
+				for _, r := range chIDRows {
+					chIDByName[r.Str("name")] = r.I64("id", 0)
+				}
+
 				return httpx.NewOrderedMap().
 					Set("range", dr.meta()).
 					Set("totals", totals).
 					Set("prevTotals", prevTotals).
 					Set("sparklines", dashSparklines(qctx, d, dr)).
-					Set("channelRank", channelRankList(chRows)).
+					Set("channelRank", channelRankList(chRows, chIDByName)).
 					Set("modelRank", modelRankList(mdlRows)).
 					Set("channelModelRank", channelModelRankList(cmRows)).
-					Set("keyRank", channelRankList(keyRows)), nil
+					Set("keyRank", channelRankList(keyRows, nil)), nil
 			})
 	})
 
@@ -702,8 +710,11 @@ func dashParseInstant(s string) (t time.Time, hasTime, ok bool) {
 	return time.Time{}, false, false
 }
 
-// channelRankList maps channel rank rows for the dashboard payload.
-func channelRankList(rows []store.Row) []map[string]any {
+// channelRankList maps channel rank rows for the dashboard payload. When
+// channelIDByName is non-nil each item carries the channel id so the frontend
+// can render the channel's real favicon; key ranks pass nil (their "name" is a
+// gateway key name, not a channel).
+func channelRankList(rows []store.Row, channelIDByName map[string]int64) []map[string]any {
 	out := make([]map[string]any, 0, len(rows))
 	for _, r := range rows {
 		item := map[string]any{
@@ -712,6 +723,9 @@ func channelRankList(rows []store.Row) []map[string]any {
 			"success":     r.I64("success", 0),
 			"totalTokens": r.I64("total_tokens", 0),
 			"avgTime":     int64(0),
+		}
+		if id, ok := channelIDByName[r.Str("name")]; ok {
+			item["id"] = id
 		}
 		if v := r.F64Ptr("avg_time"); v != nil {
 			item["avgTime"] = int64(math.Round(*v))

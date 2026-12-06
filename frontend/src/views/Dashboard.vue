@@ -204,7 +204,8 @@
               <td class="col-idx"><span class="rank-idx" :class="{ 'rank-idx--top': idx < 3 }" :data-rank="idx + 1">{{ idx + 1 }}</span></td>
               <td>
                 <div class="rank-name-cell">
-                  <span class="rank-avatar" :style="{ background: iconGradient(ch.name) }">{{ (ch.name || '?').charAt(0).toUpperCase() }}</span>
+                  <ChannelFavicon v-if="ch.id" :channel-id="ch.id" :name="ch.name" :size="24" />
+                  <span v-else class="rank-avatar" :style="{ background: iconGradient(ch.name) }">{{ (ch.name || '?').charAt(0).toUpperCase() }}</span>
                   <span class="rank-name-text">{{ ch.name }}</span>
                 </div>
               </td>
@@ -293,7 +294,6 @@
                 <td class="col-idx"><span class="rank-idx" :class="{ 'rank-idx--top': idx < 3 }" :data-rank="idx + 1">{{ idx + 1 }}</span></td>
                 <td>
                   <div class="rank-name-cell">
-                    <span class="rank-avatar" :style="{ background: iconGradient(k.name) }">{{ (k.name || '?').charAt(0).toUpperCase() }}</span>
                     <span class="rank-name-text">{{ k.name }}</span>
                   </div>
                 </td>
@@ -333,6 +333,7 @@ import {
 import { sparklinePaths } from '@/utils/sparkline'
 import TodayTrendChart from '@/components/dashboard/TodayTrendChart.vue'
 import Dialog from '@/components/common/Dialog.vue'
+import ChannelFavicon from '@/components/common/ChannelFavicon.vue'
 
 const { t } = useI18n()
 

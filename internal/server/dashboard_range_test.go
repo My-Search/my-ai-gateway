@@ -59,6 +59,11 @@ func newDashboardTestStore(t *testing.T) *store.Store {
 		`CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, key_name TEXT NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
+	// The channel ranking resolves channel ids by name (for favicons).
+	if _, err := db.Exec(
+		`CREATE TABLE channels (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
 	return store.New(db, nil)
 }
 
@@ -593,5 +598,49 @@ func TestDashboardStatsKeyRankJoinsKeyNames(t *testing.T) {
 	deleted := body.KeyRank[1]
 	if deleted.Name != "已删除密钥 #99" || deleted.Requests != 1 || deleted.Success != 1 {
 		t.Errorf("keyRank[1] = %+v, want 已删除密钥 #99 with 1 request / 1 success", deleted)
+	}
+}
+
+// The channel ranking must carry the channel id resolved from its name, so the
+// dashboard can request that channel's favicon; a logged name with no channel
+// row (renamed or deleted) stays id-less and falls back to a letter tile. Key
+// rankings must never inherit channel ids even when a key shares the name.
+func TestDashboardStatsChannelRankCarriesChannelID(t *testing.T) {
+	st := newDashboardTestStore(t)
+	if _, err := st.Exec(context.Background(),
+		"INSERT INTO channels (id, name) VALUES (7, 'c1')"); err != nil {
+		t.Fatal(err)
+	}
+	insertLog(t, st, "c-1", "start", shanghai(2026, 9, 1, 9, 35, 0))
+	insertLog(t, st, "c-1", "success", shanghai(2026, 9, 1, 9, 35, 1))
+	insertAPIKey(t, st, 1, "c1")
+	insertKeyLog(t, st, "k-1", "start", shanghai(2026, 9, 1, 10, 0, 0), 1, 0, 0)
+
+	router := gin.New()
+	registerDashboardRoutes(router.Group("/admin/api"), Deps{Store: st})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("GET",
+		"/admin/api/dashboard/stats?range=custom&from=2026-09-01T09:30:00&to=2026-09-01T12:00:00", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		ChannelRank []struct {
+			ID   int64  `json:"id"`
+			Name string `json:"name"`
+		} `json:"channelRank"`
+		KeyRank []struct {
+			ID   int64  `json:"id"`
+			Name string `json:"name"`
+		} `json:"keyRank"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.ChannelRank) != 1 || body.ChannelRank[0].ID != 7 || body.ChannelRank[0].Name != "c1" {
+		t.Errorf("channelRank = %+v, want c1 with id 7", body.ChannelRank)
+	}
+	if len(body.KeyRank) != 1 || body.KeyRank[0].ID != 0 || body.KeyRank[0].Name != "c1" {
+		t.Errorf("keyRank = %+v, want c1 without a channel id", body.KeyRank)
 	}
 }

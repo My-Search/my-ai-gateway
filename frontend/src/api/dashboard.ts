@@ -34,6 +34,7 @@ export interface DashboardTotals {
 }
 
 export interface ChannelRankItem {
+  id?: number  // 渠道 id（日志只存渠道名，后端按名回填；已删除渠道可能缺省）
   name: string
   requests: number
   success: number
