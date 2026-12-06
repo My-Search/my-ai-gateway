@@ -1,14 +1,25 @@
 <template>
-  <span class="fav-avatar" :style="{ background: loaded ? '#fff' : gradient, width: size + 'px', height: size + 'px' }">
-    <span v-if="!loaded" class="fav-avatar-letter">{{ letter }}</span>
+  <span
+    class="fav-avatar"
+    :class="`fav-avatar--${state}`"
+    :style="state === 'failed'
+      ? { background: gradient, width: size + 'px', height: size + 'px' }
+      : { width: size + 'px', height: size + 'px' }"
+  >
+    <span v-if="state === 'failed'" class="fav-avatar-letter">{{ letter }}</span>
+    <span
+      v-else-if="state === 'loading'"
+      class="fav-avatar-spinner"
+      :style="{ width: spinnerSize + 'px', height: spinnerSize + 'px' }"
+    ></span>
     <img
-      v-if="!failed"
+      v-if="state !== 'failed'"
       class="fav-avatar-img"
       :src="src"
       alt=""
       loading="lazy"
-      @load="loaded = true"
-      @error="failed = true"
+      @load="state = 'loaded'"
+      @error="state = 'failed'"
     />
   </span>
 </template>
@@ -47,22 +58,24 @@ function iconGradient(name: string): string {
 
 const gradient = computed(() => iconGradient(props.name))
 
-/* 抓取期间与失败时展示字母与花色底色（img 未加载完成不绘制内容，透明区不会
-   遮挡字母）；加载成功后底色换白并移除字母，favicon 在白底上展示原貌 */
-const loaded = ref(false)
-const failed = ref(false)
+/* 三态：loading 只显示转圈占位；loaded 白底展示 favicon；failed 才回退首字
+   与花色底色。所有状态都有底色，图片未解码完成前不会露出透明空洞。 */
+const state = ref<'loading' | 'loaded' | 'failed'>('loading')
+const spinnerSize = computed(() => (props.size >= 28 ? 12 : 10))
 
 watch(() => props.channelId, () => {
-  loaded.value = false
-  failed.value = false
+  state.value = 'loading'
 })
 
 /* img 无法携带 Authorization 头，走后端 AdminAuth 支持的 ?token= 查询参数鉴权；
-   无 token 时依赖 withCredentials 的 session cookie */
+   无 token 时依赖 withCredentials 的 session cookie。v 是抓取策略版本号，
+   策略升级（不再降级到根域图标）后作废浏览器里 max-age 一天旧图缓存 */
 const src = computed(() => {
   const base = `/admin/api/channels/${props.channelId}/favicon`
+  const params = ['v=2']
   const token = localStorage.getItem('admin_token')
-  return token ? `${base}?token=${encodeURIComponent(token)}` : base
+  if (token) params.push(`token=${encodeURIComponent(token)}`)
+  return `${base}?${params.join('&')}`
 })
 </script>
 
@@ -81,8 +94,24 @@ const src = computed(() => {
   overflow: hidden;
 }
 
+.fav-avatar--loading {
+  background: var(--bg-sunken, rgba(148, 163, 184, 0.16));
+}
+
+.fav-avatar--loaded {
+  background: #fff;
+}
+
 .fav-avatar-letter {
   line-height: 1;
+}
+
+.fav-avatar-spinner {
+  display: inline-block;
+  border: 1.5px solid color-mix(in srgb, var(--text-muted) 35%, transparent);
+  border-top-color: var(--text-secondary, #8b949e);
+  border-radius: 50%;
+  animation: fav-spin 0.8s linear infinite;
 }
 
 .fav-avatar-img {
@@ -92,5 +121,15 @@ const src = computed(() => {
   height: 100%;
   object-fit: contain;
   padding: 4px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.fav-avatar--loaded .fav-avatar-img {
+  opacity: 1;
+}
+
+@keyframes fav-spin {
+  to { transform: rotate(360deg); }
 }
 </style>

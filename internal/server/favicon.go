@@ -27,8 +27,10 @@ import (
 //
 // 抓取次序参照 magpie：每个站点先问 /api/status（new-api / one-api 面板在这报自己的
 // logo，其 /favicon.ico 是各家都一样的面板默认图，不能用），再解析根页面 <link> 声明的
-// 图标（SVG / apple-touch-icon 质量通常更好），最后才是约定路径 /favicon.ico；
-// API 域名（api.xxx.com）的根路径常是 JSON 错误而非页面，逐级剥前缀到品牌主域再试。
+// 图标（SVG / apple-touch-icon 质量通常更好），最后才是约定路径 /favicon.ico。
+// 渠道 baseUrl 多带 /v1 之类 API 前缀，前缀下没有站点图标，故原样地址失败后再用
+// 站点根（scheme://host）试一次；但绝不向父域 / 根域降级——同一主域下的子站各有
+// 自己的图标，拿主域图标张冠李戴比没有图标更糟。
 
 const (
 	faviconMaxBytes       = 256 << 10 // 图标响应体上限，超限视为异常
@@ -144,22 +146,18 @@ func respondFaviconEntry(c *gin.Context, entry faviconEntry) {
 	c.Data(http.StatusOK, entry.contentType, entry.data)
 }
 
-// faviconSites 是探测图标的站点列表：baseUrl 站点在前（保留端口/路径），然后逐级
-// 剥离一级前缀的品牌主域（非 IP 域名时，最多再探 3 个）：
-// api.deepseek.com → deepseek.com，ark.cn-beijing.volces.com → cn-beijing.volces.com → volces.com。
+// faviconSites 是探测图标的站点列表：baseUrl 原样站点在前（保留端口/路径），
+// 站点根（scheme://host）在后；两者相同时只探一次。父域 / 根域一律不探，
+// 避免同主域的子站都显示成根域那把共享图标。
 func faviconSites(origin string) []string {
 	sites := []string{strings.TrimRight(origin, "/")}
 	u, err := url.Parse(origin)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return sites
 	}
-	host := u.Hostname()
-	if strings.Contains(host, ":") || strings.Trim(host, "0123456789.") == "" { // 带端口或纯 IP
-		return sites
-	}
-	labels := strings.Split(host, ".")
-	for i := 1; len(labels)-i >= 2 && len(sites) < 4; i++ {
-		sites = append(sites, u.Scheme+"://"+strings.Join(labels[i:], "."))
+	root := u.Scheme + "://" + u.Host
+	if root != sites[0] {
+		sites = append(sites, root)
 	}
 	return sites
 }

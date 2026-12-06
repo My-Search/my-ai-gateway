@@ -50,13 +50,15 @@ func TestFaviconSites(t *testing.T) {
 		origin string
 		want   []string
 	}{
-		{"https://api.deepseek.com", []string{"https://api.deepseek.com", "https://deepseek.com"}},
-		{"https://api.deepseek.com/v1", []string{"https://api.deepseek.com/v1", "https://deepseek.com"}},
-		{"https://ark.cn-beijing.volces.com", []string{"https://ark.cn-beijing.volces.com", "https://cn-beijing.volces.com", "https://volces.com"}},
+		{"https://api.deepseek.com", []string{"https://api.deepseek.com"}},
+		{"https://api.deepseek.com/v1", []string{"https://api.deepseek.com/v1", "https://api.deepseek.com"}},
+		{"https://ark.cn-beijing.volces.com", []string{"https://ark.cn-beijing.volces.com"}},
 		{"https://openai.com", []string{"https://openai.com"}},
-		{"http://127.0.0.1:3000/v1", []string{"http://127.0.0.1:3000/v1"}},
+		{"http://127.0.0.1:3000/v1", []string{"http://127.0.0.1:3000/v1", "http://127.0.0.1:3000"}},
 		{"http://localhost:8080", []string{"http://localhost:8080"}},
-		{"https://a.b.c.d.com", []string{"https://a.b.c.d.com", "https://b.c.d.com", "https://c.d.com", "https://d.com"}},
+		// 子站只探自己，不向父域 / 根域降级（721579.xyz 是所有子站共享的根域图标）
+		{"https://freellmapi.721579.xyz/v1", []string{"https://freellmapi.721579.xyz/v1", "https://freellmapi.721579.xyz"}},
+		{"https://a.b.c.d.com", []string{"https://a.b.c.d.com"}},
 	}
 	for _, tc := range cases {
 		got := faviconSites(tc.origin)
