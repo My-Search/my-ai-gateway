@@ -177,7 +177,7 @@
             v-for="(entry, index) in combinedEntries"
             :key="entry.key"
             :data-index="index"
-            :class="{ 'row-disabled': isEntryUnavailable(entry), 'row-selected': selectedRelIds.has(entry.key), 'row-group': entry.kind === 'g' }"
+            :class="{ 'row-disabled': isEntryUnavailable(entry), 'row-selected': selectedRelIds.has(entry.key), 'row-group': entry.kind === 'g', 'row-entry': entry.kind === 'm' }"
           >
             <td v-if="selectionMode" class="col-check">
               <input
@@ -193,8 +193,9 @@
               <span v-if="currentMode === 'self_add'" class="drag-handle" :title="t('model.rels.dragSort')">≡</span>
               <span v-else class="sort-index">{{ index + 1 }}</span>
             </td>
-            <!-- 小组行：与渠道模型行同样的列式布局；组内无对应数据的列显示 --。 -->
-            <template v-if="entry.kind === 'g'">
+            <!-- 复合条目（模型小组 / 入口模型引用）：同样的列式布局；整段候选作为
+                 一个条目参与入口模型路由，因此权重/默认思考强度与小组行同义。 -->
+            <template v-if="entry.kind === 'g' || entry.kind === 'm'">
               <td>
                 <input
                   v-if="currentMode === 'self_add'"
@@ -202,73 +203,73 @@
                   type="number"
                   min="1"
                   max="1000"
-                  :value="gOf(entry).weight ?? 1"
-                  :title="t('model.rels.groupWeightHint')"
-                  @change="updateGroupRelWeight(gOf(entry), ($event.target as HTMLInputElement).value, $event)"
+                  :value="cOf(entry).weight ?? 1"
+                  :title="cOf(entry).weightHint"
+                  @change="updateCompositeRelWeight(entry, ($event.target as HTMLInputElement).value, $event)"
                 />
-                <span v-else class="text-muted">{{ gOf(entry).weight ?? 1 }}</span>
+                <span v-else class="text-muted">{{ cOf(entry).weight ?? 1 }}</span>
               </td>
               <td class="rel-type-cell">
-                <span class="group-badge">{{ t('model.rels.typeGroup') }}</span>
+                <span :class="cOf(entry).badgeClass">{{ cOf(entry).typeLabel }}</span>
               </td>
               <td class="rel-channel-cell">
                 <router-link
-                  v-if="currentMode === 'self_add' && gOf(entry).groupId"
-                  :to="'/admin/model/group/' + gOf(entry).groupId"
+                  v-if="currentMode === 'self_add' && cOf(entry).linkTo"
+                  :to="cOf(entry).linkTo"
                   class="group-name group-name-link"
-                  :title="t('group.list.manageMembers')"
-                >{{ gOf(entry).groupName }}</router-link>
-                <span v-else class="group-name" :class="{ 'text-disabled': gOf(entry).groupEnabled === 0 }">{{ gOf(entry).groupName }}</span>
+                  :title="cOf(entry).linkTitle"
+                >{{ cOf(entry).name }}</router-link>
+                <span v-else class="group-name" :class="{ 'text-disabled': cOf(entry).enabled === 0 }">{{ cOf(entry).name }}</span>
                 <span
-                  v-if="gOf(entry).groupEnabled === 0"
+                  v-if="cOf(entry).enabled === 0"
                   class="badge badge-disabled"
                 >{{ t('common.disabled') }}</span>
               </td>
               <td>
                 <div class="group-models">
                   <div class="group-model-names">
-                    <code v-for="name in (gOf(entry).memberModelNames?.length ? gOf(entry).memberModelNames : ['--'])" :key="name" class="model-tag">{{ name }}</code>
+                    <code v-for="name in cOf(entry).modelNames" :key="name" class="model-tag">{{ name }}</code>
                   </div>
                   <div class="group-models-side">
-                    <span class="badge badge-strategy">{{ groupStrategyLabel(gOf(entry).groupStrategy) }}</span>
+                    <span class="badge badge-strategy">{{ cOf(entry).strategyLabel }}</span>
                   </div>
                 </div>
               </td>
               <td>
-                <span v-if="gOf(entry).input" class="input-tags">
-                  <span v-for="type in gOf(entry).input!.split(',')" :key="type" class="input-tag" :class="'input-tag--' + type">{{ type }}</span>
+                <span v-if="cOf(entry).input" class="input-tags">
+                  <span v-for="type in cOf(entry).input!.split(',')" :key="type" class="input-tag" :class="'input-tag--' + type">{{ type }}</span>
                 </span>
                 <span v-else class="text-muted">--</span>
               </td>
               <td>
-                <span v-if="gOf(entry).maxContextLength" class="input-tag input-tag--ctx">{{ formatTokens(gOf(entry).maxContextLength) }}</span>
+                <span v-if="cOf(entry).maxContextLength" class="input-tag input-tag--ctx">{{ formatTokens(cOf(entry).maxContextLength!) }}</span>
                 <span v-else class="text-muted">--</span>
               </td>
               <td>
-                <span v-if="gOf(entry).ttftMs != null" class="resp-time">
-                  {{ formatRespTime(gOf(entry).ttftMs!) }}
-                  <span v-if="gOf(entry).sampleCount != null" class="sample-count">({{ gOf(entry).sampleCount }})</span>
+                <span v-if="cOf(entry).ttftMs != null" class="resp-time">
+                  {{ formatRespTime(cOf(entry).ttftMs!) }}
+                  <span v-if="cOf(entry).sampleCount != null" class="sample-count">({{ cOf(entry).sampleCount }})</span>
                 </span>
                 <span v-else class="resp-time-none">{{ t('model.rels.noData') }}</span>
               </td>
               <td>
-                <span v-if="gOf(entry).outputSpeed != null" class="resp-time">
-                  {{ gOf(entry).outputSpeed!.toFixed(1) }} <span class="sample-count">tokens/s</span>
+                <span v-if="cOf(entry).outputSpeed != null" class="resp-time">
+                  {{ cOf(entry).outputSpeed!.toFixed(1) }} <span class="sample-count">tokens/s</span>
                 </span>
                 <span v-else class="resp-time-none">{{ t('model.rels.noData') }}</span>
               </td>
               <td>
                 <span class="group-circuit">
-                  <span v-if="gOf(entry).circuitBroken === 1" class="badge badge-broken">{{ groupBrokenPrefix(gOf(entry).circuitBrokenScope) }}<span class="ratio-n ratio-n--broken">{{ gOf(entry).brokenCount ?? 0 }}</span>/<span class="ratio-m ratio-m--broken">{{ gOf(entry).memberCount ?? 0 }}</span>）</span>
+                  <span v-if="cOf(entry).circuitBroken === 1" class="badge badge-broken">{{ groupBrokenPrefix(cOf(entry).circuitBrokenScope) }}<span class="ratio-n ratio-n--broken">{{ cOf(entry).brokenCount ?? 0 }}</span>/<span class="ratio-m ratio-m--broken">{{ cOf(entry).memberCount ?? 0 }}</span>）</span>
                   <span v-else class="text-muted">{{ t('model.rels.brokenNone') }}</span>
                   <!-- 正常态：状态词 + 熔断成员数/成员总数；n 有熔断即标红（表示已熔断个数），
                        全熔断时 n、m 同为红色。 -->
                   <span
-                    v-if="gOf(entry).circuitBroken !== 1"
+                    v-if="cOf(entry).circuitBroken !== 1"
                     class="badge-avail"
-                    :class="{ 'badge-avail--empty': (gOf(entry).availableCount ?? 0) === 0 }"
-                    :title="(gOf(entry).availableCount ?? 0) === 0 ? t('model.rels.groupEmptyHint') : undefined"
-                  >（<span class="ratio-n" :class="{ 'ratio-n--broken': (gOf(entry).brokenCount ?? 0) > 0 }">{{ gOf(entry).brokenCount ?? 0 }}</span>/<span class="ratio-m">{{ gOf(entry).memberCount ?? 0 }}</span>）</span>
+                    :class="{ 'badge-avail--empty': (cOf(entry).availableCount ?? 0) === 0 }"
+                    :title="(cOf(entry).availableCount ?? 0) === 0 ? cOf(entry).emptyHint : undefined"
+                  >（<span class="ratio-n" :class="{ 'ratio-n--broken': (cOf(entry).brokenCount ?? 0) > 0 }">{{ cOf(entry).brokenCount ?? 0 }}</span>/<span class="ratio-m">{{ cOf(entry).memberCount ?? 0 }}</span>）</span>
                 </span>
               </td>
               <td>
@@ -276,14 +277,14 @@
                   v-if="currentMode === 'self_add'"
                   class="form-control effort-select"
                   type="text"
-                  :value="gOf(entry).reasoningEffort ?? ''"
+                  :value="cOf(entry).reasoningEffort ?? ''"
                   :list="effortDatalistId"
                   :placeholder="t('model.rels.effortCustomPlaceholder')"
-                  :title="t('model.rels.groupEffortHint')"
-                  @change="updateGroupRelEffort(gOf(entry), ($event.target as HTMLInputElement).value)"
+                  :title="cOf(entry).effortHint"
+                  @change="updateCompositeRelEffort(entry, ($event.target as HTMLInputElement).value)"
                 />
                 <span v-else class="text-muted">
-                  {{ gOf(entry).reasoningEffort ? effortLabel(gOf(entry).reasoningEffort!) : '--' }}
+                  {{ cOf(entry).reasoningEffort ? effortLabel(cOf(entry).reasoningEffort!) : '--' }}
                 </span>
               </td>
               <td>
@@ -291,7 +292,7 @@
                   <button
                     v-if="currentMode === 'self_add'"
                     class="btn btn-sm btn-danger group-remove-btn"
-                    @click="removeGroupRel(gOf(entry))"
+                    @click="removeCompositeRel(entry)"
                   >
                     <SvgIcon name="trash" :size="13" /> {{ t('model.rels.delete') }}
                   </button>
@@ -476,7 +477,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from '@/composables/useI18n'
 import { useDialog } from '@/composables/useDialog'
 import { useToast } from '@/composables/useToast'
-import { modelApi, type CustomModel, type ModelChannelRel, type ModelGroupRel, type AvailableModelGroup, type RelMode } from '@/api/model'
+import { modelApi, type CustomModel, type ModelChannelRel, type ModelGroupRel, type ModelEntryRel, type AvailableModelGroup, type RelMode } from '@/api/model'
 import { groupApi } from '@/api/group'
 import { formatLocalDateTimeFull } from '@/utils/date'
 import { formatTokens } from '@/utils/format'
@@ -493,15 +494,17 @@ const { showToast } = useToast()
 const model = ref<CustomModel | null>(null)
 const rels = ref<ModelChannelRel[]>([])
 const groupRels = ref<ModelGroupRel[]>([])
+const entryRels = ref<ModelEntryRel[]>([])
 const availableGroups = ref<AvailableModelGroup[]>([])
 const loading = ref(true)
 const availableModels = ref<any[]>([])
 const inheritableModels = ref<CustomModel[]>([])
+const entryModelCandidates = ref<CustomModel[]>([])
 const inheritFromModelName = ref<string | null>(null)
 const showSourcePicker = ref(false)
 
 /* ---------- 添加关联：类型下拉 + 单输入框过滤选择 ---------- */
-/** 待添加的关联类型：cm=渠道模型 / g=模型小组 / m=入口模型（聚合其关联）/ r=规则匹配 */
+/** 待添加的关联类型：cm=渠道模型 / g=模型小组 / m=入口模型（引用式，实时展开） */
 type AddType = 'cm' | 'g' | 'm'
 const addType = ref<AddType>('cm')
 /** 当前类型下勾选的候选 ID */
@@ -509,9 +512,9 @@ const selectedCandidateIds = ref<number[]>([])
 // 切换类型时清空勾选与规则：不同类型的候选 ID 空间互不相通
 watch(addType, async (type) => {
   selectedCandidateIds.value = []
-  // 入口模型候选按需加载（仅在该类型下使用）
-  if (type === 'm' && inheritableModels.value.length === 0) {
-    await loadInheritableModels()
+  // 入口模型引用候选按需加载（仅在该类型下使用；继承源候选单独加载）
+  if (type === 'm' && entryModelCandidates.value.length === 0) {
+    await loadEntryModelCandidates()
   }
 })
 // 用 0 而非 null：SearchableSelect 的 modelValue 类型不允许 null
@@ -601,10 +604,10 @@ function removeSelectedRels() {
       try {
         // 与单条删除一致：若已调整过顺序（未保存），先持久化，避免 loadData 刷新丢失排序
         if (!(await persistOrder())) return
-        // 勾选集合存的是合并条目的 key（"cm:<id>" / "g:<id>" / "r:<id>"），按前缀分流删除。
+        // 勾选集合存的是合并条目的 key（"cm:<id>" / "g:<id>" / "m:<id>"），按前缀分流删除。
         const cmIds = ids.filter(k => k.startsWith('cm:')).map(k => Number(k.slice(3)))
         const gIds = ids.filter(k => k.startsWith('g:')).map(k => Number(k.slice(2)))
-        const rIds = ids.filter(k => k.startsWith('r:')).map(k => Number(k.slice(2)))
+        const mIds = ids.filter(k => k.startsWith('m:')).map(k => Number(k.slice(2)))
         let ok = true
         if (cmIds.length > 0) {
           const res = await modelApi.batchRemoveRels(cmIds)
@@ -620,9 +623,9 @@ function removeSelectedRels() {
             openDialog({ title: t('model.rels.deleteFailed'), message: res.data.error || t('error.unknown') })
           }
         }
-        if (ok && rIds.length > 0) {
-          // 规则关联走同一个批量删除接口，用 "r:<id>" 前缀区分。
-          const res = await modelApi.batchRemoveRels(rIds.map(id => 'r:' + id))
+        if (ok && mIds.length > 0) {
+          // 入口模型引用关联走同一个批量删除接口，用 "m:<id>" 前缀区分。
+          const res = await modelApi.batchRemoveRels(mIds.map(id => 'm:' + id))
           if (!res.data.success) {
             ok = false
             openDialog({ title: t('model.rels.deleteFailed'), message: res.data.error || t('error.unknown') })
@@ -645,11 +648,15 @@ function isRelUnavailable(rel: ModelChannelRel): boolean {
 }
 
 /** 合并条目不可用：渠道模型行按渠道/Key 判定；小组行看小组被禁用或可用成员数为 0；
- *  规则行看当前命中集合里是否有可路由的渠道模型。 */
+ *  入口模型引用行看源模型被禁用或可用渠道模型数为 0。 */
 function isEntryUnavailable(entry: RelEntry): boolean {
   if (entry.kind === 'g') {
     const g = gOf(entry)
     return g.groupEnabled === 0 || (g.availableCount ?? 0) === 0
+  }
+  if (entry.kind === 'm') {
+    const m = mOf(entry)
+    return m.sourceModelEnabled === 0 || (m.availableCount ?? 0) === 0
   }
   return isRelUnavailable(cmOf(entry))
 }
@@ -818,12 +825,18 @@ const inheritableOptions = computed(() => {
   }))
 })
 
+const entryModelOptions = computed(() => {
+  const existing = new Set(entryRels.value.map(r => r.sourceModelId))
+  return entryModelCandidates.value
+    .filter(m => m.id != null && !existing.has(m.id))
+    .map(m => ({ value: m.id!, label: m.modelName }))
+})
+
 /* ---------- 添加关联：按类型给出候选与占位文案 ---------- */
 const candidateOptions = computed(() => {
   if (addType.value === 'cm') return selectOptions.value
   if (addType.value === 'g') return groupOptions.value
-  // 入口模型聚合：可重复聚合（后端按渠道模型/小组去重），因此不排除已聚合过的
-  return inheritableOptions.value
+  return entryModelOptions.value
 })
 
 const candidatePlaceholder = computed(() => {
@@ -835,17 +848,23 @@ const candidatePlaceholder = computed(() => {
 /** 添加按钮可用性：需有勾选候选 */
 const canAdd = computed(() => selectedCandidateIds.value.length > 0)
 
-/* ---------- 直连关联与小组关联的统一队列 ----------
- * 两类关联共用 sort_order，页面上展示为一张合并列表；拖拽排序后把合并顺序
- * 用 "cm:<relId>" / "g:<relId>" 前缀提交给后端统一编号。
- * kind: 'cm' = 渠道模型关联，'g' = 模型小组关联。
+/* ---------- 直连关联、小组关联与入口模型引用的统一队列 ----------
+ * 三类关联共用 sort_order，页面上展示为一张合并列表；拖拽排序后把合并顺序
+ * 用 "cm:<relId>" / "g:<relId>" / "m:<relId>" 前缀提交给后端统一编号。
+ * kind: 'cm' = 渠道模型关联，'g' = 模型小组关联，'m' = 入口模型引用关联。
  */
-type RelEntry = { key: string; kind: 'cm' | 'g'; sortOrder: number; rel: ModelChannelRel | ModelGroupRel }
+type RelEntry = {
+  key: string
+  kind: 'cm' | 'g' | 'm'
+  sortOrder: number
+  rel: ModelChannelRel | ModelGroupRel | ModelEntryRel
+}
 
 const combinedEntries = computed<RelEntry[]>(() => {
   const cm: RelEntry[] = rels.value.map(r => ({ key: 'cm:' + r.id, kind: 'cm', sortOrder: r.sortOrder, rel: r }))
   const g: RelEntry[] = groupRels.value.map(r => ({ key: 'g:' + r.id, kind: 'g', sortOrder: r.sortOrder, rel: r }))
-  return [...cm, ...g].sort((a, b) => a.sortOrder - b.sortOrder)
+  const m: RelEntry[] = entryRels.value.map(r => ({ key: 'm:' + r.id, kind: 'm', sortOrder: r.sortOrder, rel: r }))
+  return [...cm, ...g, ...m].sort((a, b) => a.sortOrder - b.sortOrder)
 })
 
 /** 模板里把合并条目还原为渠道模型关联行的类型窄化辅助。 */
@@ -856,6 +875,100 @@ function cmOf(entry: RelEntry): ModelChannelRel {
 /** 模板里把合并条目还原为小组关联行的类型窄化辅助。 */
 function gOf(entry: RelEntry): ModelGroupRel {
   return entry.rel as ModelGroupRel
+}
+
+/** 模板里把合并条目还原为入口模型引用行的类型窄化辅助。 */
+function mOf(entry: RelEntry): ModelEntryRel {
+  return entry.rel as ModelEntryRel
+}
+
+/** 复合条目（小组 / 入口模型引用）的统一展示视图，模板只读这一份字段。 */
+type CompositeView = {
+  weight?: number
+  reasoningEffort?: string | null
+  name: string
+  enabled?: number
+  linkTo: string
+  linkTitle: string
+  typeLabel: string
+  badgeClass: string
+  strategyLabel: string
+  modelNames: string[]
+  input?: string
+  maxContextLength?: number | null
+  ttftMs?: number | null
+  sampleCount?: number | null
+  outputSpeed?: number | null
+  circuitBroken?: number
+  circuitBrokenScope?: string | null
+  brokenCount?: number
+  memberCount?: number
+  availableCount?: number
+  emptyHint: string
+  weightHint: string
+  effortHint: string
+}
+
+function compositeView(entry: RelEntry): CompositeView {
+  if (entry.kind === 'g') {
+    const g = gOf(entry)
+    return {
+      weight: g.weight,
+      reasoningEffort: g.reasoningEffort,
+      name: g.groupName ?? '',
+      enabled: g.groupEnabled,
+      linkTo: g.groupId ? `/admin/model/group/${g.groupId}` : '',
+      linkTitle: t('group.list.manageMembers'),
+      typeLabel: t('model.rels.typeGroup'),
+      badgeClass: 'group-badge',
+      strategyLabel: groupStrategyLabel(g.groupStrategy),
+      modelNames: g.memberModelNames?.length ? g.memberModelNames : ['--'],
+      input: g.input,
+      maxContextLength: g.maxContextLength,
+      ttftMs: g.ttftMs,
+      sampleCount: g.sampleCount,
+      outputSpeed: g.outputSpeed,
+      circuitBroken: g.circuitBroken,
+      circuitBrokenScope: g.circuitBrokenScope,
+      brokenCount: g.brokenCount,
+      memberCount: g.memberCount,
+      availableCount: g.availableCount,
+      emptyHint: t('model.rels.groupEmptyHint'),
+      weightHint: t('model.rels.groupWeightHint'),
+      effortHint: t('model.rels.groupEffortHint')
+    }
+  }
+  const m = mOf(entry)
+  return {
+    weight: m.weight,
+    reasoningEffort: m.reasoningEffort,
+    name: m.sourceModelName ?? '',
+    enabled: m.sourceModelEnabled,
+    linkTo: m.sourceModelId ? `/admin/model/rels/${m.sourceModelId}` : '',
+    linkTitle: t('model.rels.manageEntryRels'),
+    typeLabel: t('model.rels.typeEntryModel'),
+    badgeClass: 'entry-badge',
+    strategyLabel: groupStrategyLabel(m.sourceModelStrategy),
+    modelNames: m.memberModelNames?.length ? m.memberModelNames : ['--'],
+    input: m.input,
+    maxContextLength: m.maxContextLength,
+    ttftMs: m.ttftMs,
+    sampleCount: m.sampleCount,
+    outputSpeed: m.outputSpeed,
+    circuitBroken: m.circuitBroken,
+    circuitBrokenScope: m.circuitBrokenScope,
+    brokenCount: m.brokenCount,
+    memberCount: m.memberCount,
+    availableCount: m.availableCount,
+    emptyHint: t('model.rels.entryModelEmptyHint'),
+    weightHint: t('model.rels.entryWeightHint'),
+    effortHint: t('model.rels.entryEffortHint')
+  }
+}
+
+/** 模板里的复合条目视图入口：只有小组/入口模型行会调用。 */
+function cOf(entry: RelEntry): CompositeView {
+  return compositeView(entry)
 }
 
 function groupStrategyLabel(s?: string): string {
@@ -897,6 +1010,8 @@ async function loadData() {
     rels.value = res.data.rels.sort((a, b) => a.sortOrder - b.sortOrder)
     // 小组关联与渠道模型关联共用同一序号空间，合并后按序号统一排序展示。
     groupRels.value = (res.data.groupRels || []).sort((a, b) => a.sortOrder - b.sortOrder)
+    // 入口模型引用是第三类共用序号空间的关联，同样按序号合并。
+    entryRels.value = (res.data.entryRels || []).sort((a, b) => a.sortOrder - b.sortOrder)
     availableGroups.value = res.data.availableGroups || []
     originalRelIds.value = combinedEntries.value.map(e => e.key)
     isDirty.value = false
@@ -936,6 +1051,17 @@ async function loadInheritableModels() {
   }
 }
 
+async function loadEntryModelCandidates() {
+  const id = Number(route.params.id)
+  try {
+    const res = await modelApi.getEntryModelCandidates(id)
+    entryModelCandidates.value = res.data
+  } catch (e: any) {
+    // 静默失败：候选加载失败时下拉为空，用户可再次切换类型重试
+    entryModelCandidates.value = []
+  }
+}
+
 async function addRel() {
   if (currentMode.value !== 'self_add') return
   const id = Number(route.params.id)
@@ -957,10 +1083,10 @@ async function addRel() {
         openDialog({ title: t('model.rels.addFailed'), message: res.data.error || t('error.unknown') })
       }
     } else {
-      // 入口模型聚合：把所选入口模型当前生效的关联复制为快照（后端去重）
-      const res = await modelApi.aggregateRels(id, ids)
+      // 入口模型引用：只新增一条引用行，路由时实时展开源模型当前生效的关联
+      const res = await modelApi.addEntryModelRels(id, ids)
       if (res.data.success) {
-        showToast(t('model.rels.aggregateDone').replace('{count}', String(res.data.count ?? 0)))
+        showToast(t('model.rels.entryRelAdded').replace('{count}', String(res.data.count ?? 0)))
       } else {
         ok = false
         openDialog({ title: t('model.rels.addFailed'), message: res.data.error || t('error.unknown') })
@@ -996,6 +1122,47 @@ async function removeGroupRel(rel: ModelGroupRel) {
       }
     }
   })
+}
+
+/** 复合条目删除：小组走小组关联接口，入口模型引用走入口模型关联接口。 */
+function removeCompositeRel(entry: RelEntry) {
+  if (entry.kind === 'g') return removeGroupRel(gOf(entry))
+  return removeEntryRel(mOf(entry))
+}
+
+async function removeEntryRel(rel: ModelEntryRel) {
+  if (currentMode.value !== 'self_add') return
+  openDialog({
+    title: t('common.confirmDelete'),
+    message: t('model.rels.deleteConfirm'),
+    type: 'confirm',
+    confirmClass: 'btn-danger',
+    onConfirm: async () => {
+      try {
+        if (!(await persistOrder())) return
+        const res = await modelApi.removeEntryRel(rel.id)
+        if (res.data.success) {
+          await loadData()
+        } else {
+          openDialog({ title: t('model.rels.deleteFailed'), message: res.data.error || t('error.unknown') })
+        }
+      } catch (e: any) {
+        openDialog({ title: t('model.rels.deleteFailed'), message: e.message })
+      }
+    }
+  })
+}
+
+/** 复合条目权重更新：小组与入口模型引用的语义一致（整段候选在入口环上的份额）。 */
+function updateCompositeRelWeight(entry: RelEntry, raw: string, evt?: Event) {
+  if (entry.kind === 'g') return updateGroupRelWeight(gOf(entry), raw, evt)
+  return updateEntryRelWeight(mOf(entry), raw, evt)
+}
+
+/** 复合条目默认思考强度更新。 */
+function updateCompositeRelEffort(entry: RelEntry, value: string) {
+  if (entry.kind === 'g') return updateGroupRelEffort(gOf(entry), value)
+  return updateEntryRelEffort(mOf(entry), value)
 }
 
 function removeRel(rel: ModelChannelRel) {
@@ -1101,6 +1268,47 @@ async function updateGroupRelEffort(rel: ModelGroupRel, value: string) {
   }
 }
 
+/**
+ * 保存「入口模型引用」关联的粘性权重：1-1000，非法或空值按 1 处理。
+ * 整段嵌套候选作为一条队列条目参与入口模型哈希环，与源模型内部权重互不影响。
+ */
+async function updateEntryRelWeight(rel: ModelEntryRel, raw: string, evt?: Event) {
+  const parsed = Number.parseInt(raw, 10)
+  const weight = Number.isFinite(parsed) ? Math.min(1000, Math.max(1, parsed)) : 1
+  const input = evt?.target as HTMLInputElement | undefined
+  try {
+    const res = await modelApi.updateEntryRelWeight(rel.id, weight)
+    if (res.data.success) {
+      rel.weight = weight
+      if (input) input.value = String(weight)
+    } else {
+      if (input) input.value = String(rel.weight ?? 1)
+      openDialog({ title: t('error.updateFailed'), message: res.data.error || t('error.unknown') })
+    }
+  } catch (e: any) {
+    if (input) input.value = String(rel.weight ?? 1)
+    openDialog({ title: t('error.updateFailed'), message: e.message })
+  }
+}
+
+/**
+ * 保存「入口模型引用」关联的默认思考强度（支持自定义输入值）。
+ * 仅当嵌套候选自身未配置思考强度时对其生效，候选配置优先。
+ */
+async function updateEntryRelEffort(rel: ModelEntryRel, value: string) {
+  const effort = value.trim() || null
+  try {
+    const res = await modelApi.updateEntryRelReasoningEffort(rel.id, effort)
+    if (res.data.success) {
+      rel.reasoningEffort = effort
+    } else {
+      openDialog({ title: t('error.updateFailed'), message: res.data.error || t('error.unknown') })
+    }
+  } catch (e: any) {
+    openDialog({ title: t('error.updateFailed'), message: e.message })
+  }
+}
+
 function initSortable() {
   if (sortableInstance) {
     sortableInstance.destroy()
@@ -1139,21 +1347,26 @@ function initSortable() {
   })
 }
 
-/** 把合并后的条目顺序写回两类关联的 sortOrder（仅本地状态，调用 saveOrder 持久化）。 */
+/** 把合并后的条目顺序写回各关联的 sortOrder（仅本地状态，调用 saveOrder 持久化）。 */
 function applyCombinedOrder(entries: RelEntry[]) {
   const nextRels: ModelChannelRel[] = []
   const nextGroups: ModelGroupRel[] = []
+  const nextEntries: ModelEntryRel[] = []
   entries.forEach((e, i) => {
     if (e.kind === 'cm') {
       const rel = e.rel as ModelChannelRel
       nextRels.push({ ...rel, sortOrder: i })
-    } else {
+    } else if (e.kind === 'g') {
       const rel = e.rel as ModelGroupRel
       nextGroups.push({ ...rel, sortOrder: i })
+    } else {
+      const rel = e.rel as ModelEntryRel
+      nextEntries.push({ ...rel, sortOrder: i })
     }
   })
   rels.value = nextRels
   groupRels.value = nextGroups
+  entryRels.value = nextEntries
 }
 
 /**
@@ -1283,6 +1496,7 @@ watch(() => route.params.id, async (newId, oldId) => {
   selectedCandidateIds.value = []
   addType.value = 'cm'
   inheritableModels.value = []
+  entryModelCandidates.value = []
   await loadData()
   await nextTick()
   initSortable()
@@ -1858,6 +2072,20 @@ td.rel-type-cell {
 /* 小组行：与渠道模型行同列布局，紫色左侧强调条 + 浅底色区分子路由身份。 */
 tbody tr.row-group > td {
   background-color: color-mix(in srgb, var(--accent-purple, #c678dd) 5%, transparent);
+}
+/* 入口模型引用行：同样的子路由语义，用蓝色浅底与「模型」类型徽章区分。 */
+tbody tr.row-entry > td {
+  background-color: color-mix(in srgb, var(--accent-blue, #58a6ff) 5%, transparent);
+}
+.entry-badge {
+  flex: none;
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-weight: 600;
+  background: rgba(88, 166, 255, 0.15);
+  color: var(--accent-blue, #58a6ff);
+  margin-right: 6px;
 }
 .group-badge {
   flex: none;

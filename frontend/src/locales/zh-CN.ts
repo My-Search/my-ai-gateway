@@ -345,7 +345,7 @@ export default {
 
   /* ========== Model Rels ========== */
   'model.rels.title': '模型关联 - {name}',
-  'model.rels.subtitle': '入口模型可用的渠道模型与模型小组，按顺序决定每次请求优先走哪个上游。',
+  'model.rels.subtitle': '入口模型可用的渠道模型、模型小组与入口模型引用，按顺序决定每次请求优先走哪个上游。',
   'model.rels.addRel': '添加关联',
   'model.rels.saveOrder': '保存顺序',
   'model.rels.sort': '排序',
@@ -910,14 +910,19 @@ export default {
   'model.rels.groupEmptyHint': '小组暂无可用成员，请求将跳过该小组',
   'model.rels.selectGroup': '选择要关联的模型小组…',
   'model.rels.groupWeightHint': '小组权重（1-1000）：小组整体作为一个条目参与入口模型的粘性哈希，权重越大分到的会话越多；组内成员权重单独作用于组内排序，互不影响。顺序策略忽略该值。',
+  'model.rels.typeEntryModel': '入口模型',
+  'model.rels.entryModelEmptyHint': '入口模型暂无可用关联，请求将跳过该引用',
+  'model.rels.selectEntryModel': '选择要关联的入口模型…',
+  'model.rels.entryWeightHint': '入口模型引用权重（1-1000）：整段嵌套候选作为一个条目参与入口模型的粘性哈希，权重越大分到的会话越多；源模型内部权重单独生效。顺序策略忽略该值。',
+  'model.rels.entryEffortHint': '入口模型引用关联的思考强度作为默认值：嵌套候选未单独配置时对其生效；候选已配置的思考强度优先。留空表示不设置。',
+  'model.rels.entryRelAdded': '已添加 {count} 条入口模型关联',
+  'model.rels.manageEntryRels': '管理入口模型关联',
 
   /* ========== Rels: add bar (类型下拉 + 过滤选择) ========== */
   'model.rels.addType': '关联类型',
   'model.rels.addTypeChannel': '渠道模型',
   'model.rels.addTypeGroup': '模型小组',
   'model.rels.addTypeModel': '入口模型',
-  'model.rels.selectEntryModel': '选择要聚合的入口模型…',
-  'model.rels.aggregateDone': '已从所选入口模型聚合 {count} 条关联',
 
   /* ========== Rels: rule rows ========== */
   'model.rels.rulePattern': '匹配规则',

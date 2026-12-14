@@ -312,6 +312,8 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 
 		d.Store.Exec(ctx, "DELETE FROM model_channel_rels WHERE model_id = ?", id)
 		d.Store.Exec(ctx, "DELETE FROM model_group_rels WHERE model_id = ?", id)
+		// 入口模型引用式关联：引用行随被引用模型一起级联删除（用户的删除语义）。
+		d.Store.Exec(ctx, "DELETE FROM model_entry_rels WHERE model_id = ? OR source_model_id = ?", id, id)
 		d.Store.Exec(ctx, "DELETE FROM circuit_breaker_configs WHERE model_id = ?", id)
 		d.Store.Exec(ctx, "DELETE FROM prompt_injections WHERE model_id = ?", id)
 		d.Store.Exec(ctx, "DELETE FROM models WHERE id = ?", id)
@@ -383,12 +385,14 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 		applyRelBrokenMarks(ctx, d.Store, relStats)
 
 		groupRels := resolveModelGroupRels(ctx, d.Store, id, make(map[int64]bool))
+		entryRels := resolveModelEntryRels(ctx, d.Store, id, make(map[int64]bool))
 		groups := resolveModelGroups(ctx, d.Store, id)
 
 		httpx.OK(c, httpx.NewOrderedMap().
 			Set("model", model).
 			Set("rels", relStats).
 			Set("groupRels", groupRels).
+			Set("entryRels", entryRels).
 			Set("availableModels", availModels).
 			Set("availableGroups", groups).
 			Set("inheritFromModelName", inheritFromName))
@@ -439,6 +443,39 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 		}
 		out := make([]models.Model, 0, len(rows))
 		for _, r := range rows {
+			out = append(out, store.RowToModel(r))
+		}
+		httpx.OK(c, out)
+	})
+
+	// GET /admin/api/models/{id}/entry-candidates
+	// 「入口模型 -> 入口模型」引用关联的候选：启用、不等于自身、尚未关联，
+	// 且关联后不会形成环路（含继承链与已有的入口模型引用）。
+	g.GET("/models/:id/entry-candidates", func(c *gin.Context) {
+		ctx := c.Request.Context()
+		id, ok := pathID(c, "id")
+		if !ok {
+			notFound(c, "模型不存在")
+			return
+		}
+		if d.Store.QueryOneOrZero(ctx, "SELECT id FROM models WHERE id=?", id) == nil {
+			notFound(c, "模型不存在")
+			return
+		}
+		rows, _ := d.Store.Query(ctx, "SELECT * FROM models WHERE enabled=1 AND id!=? ORDER BY model_name ASC", id)
+		existing := map[int64]bool{}
+		for _, r := range resolveExistingEntryModelIDs(ctx, d.Store, id) {
+			existing[r] = true
+		}
+		out := make([]models.Model, 0, len(rows))
+		for _, r := range rows {
+			candidateID := r.I64("id", 0)
+			if existing[candidateID] {
+				continue
+			}
+			if modelReaches(ctx, d.Store, candidateID, id, map[int64]bool{}, nil) {
+				continue
+			}
 			out = append(out, store.RowToModel(r))
 		}
 		httpx.OK(c, out)
@@ -498,6 +535,12 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 				cycleBrokenModel.RelMode = models.Str("self_add")
 				cycleBrokenModel.InheritFromModelID = nil
 			}
+			// 继承链之外，入口模型引用也可能把源模型绕回当前模型。两种情况都不能
+			// 自动修复（清空引用会悄悄改掉用户的关联配置），直接拒绝并提示先调整。
+			if modelReaches(ctx, d.Store, *body.SourceModelID, id, map[int64]bool{}, nil) {
+				httpx.OK(c, failureEnvelope("切换后会形成循环引用（入口模型关联），请先调整相关模型的关联"))
+				return
+			}
 			now := jtime.FormatApp(time.Now().UTC())
 			d.Store.Exec(ctx, "UPDATE models SET rel_mode='inherit', inherit_from_model_id=?, updated_at=? WHERE id=?", *body.SourceModelID, now, id)
 		} else {
@@ -531,10 +574,10 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 		var body struct {
 			ChannelModelIDs []int64 `json:"channelModelIds"`
 			GroupIDs        []int64 `json:"groupIds"`
-			// SourceModelIDs 是「入口模型聚合」的源模型列表：把每个源当前生效的
-			// 关联（沿继承链解析）复制为本模型的快照，与直连/小组关联一样去重后追加。
-			SourceModelIDs []int64 `json:"sourceModelIds"`
-			SortedRelIDs   string  `json:"sortedRelIds"`
+			// EntryModelIDs 是「入口模型 -> 入口模型」的引用关联：只保存源模型 ID，
+			// 路由时实时展开源模型当前生效的关联（不复制快照）。
+			EntryModelIDs []int64 `json:"entryModelIds"`
+			SortedRelIDs  string  `json:"sortedRelIds"`
 		}
 		if err := c.ShouldBindJSON(&body); err != nil {
 			httpx.OK(c, failureEnvelope("请求参数错误"))
@@ -552,10 +595,18 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			return
 		}
 
-		// Get next sort order. 渠道模型关联与小组关联共用同一序号空间，
-		// 因此下个序号要同时看两张表的最大值，避免新增项插到已有项之间。
+		// 入口模型引用先整体校验（环路/自身/不存在），全部通过后再写库，避免一半成功。
+		entryIDs, errMsg := validateEntryModelAdditions(ctx, d.Store, modelID, body.EntryModelIDs)
+		if errMsg != "" {
+			httpx.OK(c, failureEnvelope(errMsg))
+			return
+		}
+
+		// Get next sort order. 渠道模型关联、小组关联与入口模型引用共用同一
+		// 序号空间，因此下个序号要同时看三张表的最大值，避免新增项插到已有项之间。
 		lastRel, _ := d.Store.QueryOne(ctx, "SELECT sort_order FROM model_channel_rels WHERE model_id=? ORDER BY sort_order DESC LIMIT 1", modelID)
 		lastGroup, _ := d.Store.QueryOne(ctx, "SELECT sort_order FROM model_group_rels WHERE model_id=? ORDER BY sort_order DESC LIMIT 1", modelID)
+		lastEntry, _ := d.Store.QueryOne(ctx, "SELECT sort_order FROM model_entry_rels WHERE model_id=? ORDER BY sort_order DESC LIMIT 1", modelID)
 		nextSort := int64(0)
 		if lastRel != nil {
 			nextSort = lastRel.I64("sort_order", 0) + 1
@@ -563,6 +614,11 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 		if lastGroup != nil {
 			if g := lastGroup.I64("sort_order", 0) + 1; g > nextSort {
 				nextSort = g
+			}
+		}
+		if lastEntry != nil {
+			if e := lastEntry.I64("sort_order", 0) + 1; e > nextSort {
+				nextSort = e
 			}
 		}
 
@@ -597,10 +653,22 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 				nextSort++
 			}
 		}
-		added += aggregateModelRels(ctx, d.Store, modelID, body.SourceModelIDs, &nextSort, now)
+		for _, srcID := range entryIDs {
+			existing, _ := d.Store.QueryOne(ctx, "SELECT id FROM model_entry_rels WHERE model_id=? AND source_model_id=?", modelID, srcID)
+			if existing != nil {
+				continue
+			}
+			_, err := d.Store.Insert(ctx,
+				"INSERT INTO model_entry_rels (model_id, source_model_id, weight, enabled, sort_order, created_at) VALUES (?, ?, 1, 1, ?, ?)",
+				modelID, srcID, nextSort, now)
+			if err == nil {
+				added++
+				nextSort++
+			}
+		}
 
-		// Apply sortedRelIds if present (reorder). 序号同时作用于两类关联，
-		// 前端用 "cm:<relId>" / "g:<relId>" 前缀区分，避免两张表的 id 相互覆盖。
+		// Apply sortedRelIds if present (reorder). 序号同时作用于三类关联，
+		// 前端用 "cm:<relId>" / "g:<relId>" / "m:<relId>" 前缀区分，避免多张表的 id 相互覆盖。
 		if body.SortedRelIDs != "" {
 			applyCombinedRelOrder(ctx, d.Store, strings.Split(body.SortedRelIDs, ","))
 		}
@@ -632,7 +700,7 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 	})
 
 	// POST /admin/api/models/rels/batch-delete
-	// relIds 同时接受渠道模型关联、小组关联与规则关联：前端用 "cm:<id>" / "g:<id>"
+	// relIds 同时接受渠道模型关联、小组关联与入口模型引用关联：前端用 "cm:<id>" / "g:<id>"
 	// / "r:<id>" 前缀区分，裸数字按渠道模型关联处理（兼容旧调用）。
 	g.POST("/models/rels/batch-delete", func(c *gin.Context) {
 		ctx := c.Request.Context()
@@ -655,6 +723,8 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			switch kind {
 			case "g":
 				table = "model_group_rels"
+			case "m":
+				table = "model_entry_rels"
 			default:
 				table = "model_channel_rels"
 			}
@@ -691,7 +761,7 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 	})
 
 	// PUT /admin/api/models/rels/sort
-	// sortedRelIds 是两类关联的混合顺序（"cm:<id>" / "g:<id>"），序号统一写入
+	// sortedRelIds 是三类关联的混合顺序（"cm:<id>" / "g:<id>" / "m:<id>"），序号统一写入
 	// 各自的 sort_order，路由时再按同一序号空间合并。
 	g.PUT("/models/rels/sort", func(c *gin.Context) {
 		ctx := c.Request.Context()
@@ -824,6 +894,83 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			d.Store.Exec(ctx, "UPDATE model_group_rels SET reasoning_effort=? WHERE id=?", strings.TrimSpace(*body.ReasoningEffort), relID)
 		} else {
 			d.Store.Exec(ctx, "UPDATE model_group_rels SET reasoning_effort=NULL WHERE id=?", relID)
+		}
+		httpx.OK(c, httpx.NewOrderedMap().Set("success", true))
+	})
+
+	// DELETE /admin/api/models/entry-rels/{relId}
+	g.DELETE("/models/entry-rels/:relId", func(c *gin.Context) {
+		ctx := c.Request.Context()
+		relID, ok := pathID(c, "relId")
+		if !ok {
+			httpx.OK(c, failureEnvelope("关联不存在"))
+			return
+		}
+		relRow, err := d.Store.QueryOne(ctx, "SELECT * FROM model_entry_rels WHERE id = ?", relID)
+		if err != nil {
+			httpx.OK(c, failureEnvelope("关联不存在"))
+			return
+		}
+		modelRow, _ := d.Store.QueryOne(ctx, "SELECT model_name, rel_mode FROM models WHERE id=?", relRow.I64("model_id", 0))
+		if modelRow != nil && modelRow.Str("rel_mode") == "inherit" {
+			httpx.OK(c, failureEnvelope(fmt.Sprintf("模型「%s」当前为继承模式，无法修改关联", modelRow.Str("model_name"))))
+			return
+		}
+		d.Store.Exec(ctx, "DELETE FROM model_entry_rels WHERE id = ?", relID)
+		httpx.OK(c, httpx.NewOrderedMap().Set("success", true))
+	})
+
+	// PUT /admin/api/models/entry-rels/{relId}/sort
+	g.PUT("/models/entry-rels/:relId/sort", func(c *gin.Context) {
+		ctx := c.Request.Context()
+		relID, ok := pathID(c, "relId")
+		if !ok {
+			httpx.OK(c, failureEnvelope("关联不存在"))
+			return
+		}
+		var body struct {
+			SortOrder int `json:"sortOrder"`
+		}
+		_ = c.ShouldBindJSON(&body)
+		d.Store.Exec(ctx, "UPDATE model_entry_rels SET sort_order=? WHERE id=?", body.SortOrder, relID)
+		httpx.OK(c, httpx.NewOrderedMap().Set("success", true))
+	})
+
+	// PUT /admin/api/models/entry-rels/{relId}/weight
+	// 入口模型引用关联的粘性权重（1-1000）：整段嵌套候选作为一条队列条目参与
+	// 当前入口模型的一致性哈希环，权重决定它分到的会话份额。
+	g.PUT("/models/entry-rels/:relId/weight", func(c *gin.Context) {
+		ctx := c.Request.Context()
+		relID, ok := pathID(c, "relId")
+		if !ok {
+			httpx.OK(c, failureEnvelope("关联不存在"))
+			return
+		}
+		var body struct {
+			Weight int `json:"weight"`
+		}
+		_ = c.ShouldBindJSON(&body)
+		d.Store.Exec(ctx, "UPDATE model_entry_rels SET weight=? WHERE id=?", clampRelWeight(body.Weight), relID)
+		httpx.OK(c, httpx.NewOrderedMap().Set("success", true))
+	})
+
+	// PUT /admin/api/models/entry-rels/{relId}/reasoning-effort
+	// 入口模型引用关联的默认思考强度：仅当嵌套候选自身未配置时对其生效。
+	g.PUT("/models/entry-rels/:relId/reasoning-effort", func(c *gin.Context) {
+		ctx := c.Request.Context()
+		relID, ok := pathID(c, "relId")
+		if !ok {
+			httpx.OK(c, failureEnvelope("关联不存在"))
+			return
+		}
+		var body struct {
+			ReasoningEffort *string `json:"reasoningEffort"`
+		}
+		_ = c.ShouldBindJSON(&body)
+		if body.ReasoningEffort != nil {
+			d.Store.Exec(ctx, "UPDATE model_entry_rels SET reasoning_effort=? WHERE id=?", strings.TrimSpace(*body.ReasoningEffort), relID)
+		} else {
+			d.Store.Exec(ctx, "UPDATE model_entry_rels SET reasoning_effort=NULL WHERE id=?", relID)
 		}
 		httpx.OK(c, httpx.NewOrderedMap().Set("success", true))
 	})
@@ -1037,73 +1184,278 @@ func resolveModelGroupRels(ctx context.Context, st *store.Store, modelID int64, 
 	return out
 }
 
-// aggregateModelRels 实现「入口模型聚合」：把每个源入口模型当前生效的关联
-// （沿继承链解析到最终的自添加模型）复制为 modelID 的快照，之后两边互不影响。
-// 复制口径与路由一致——被显式禁用的关联行不带入；渠道模型/小组按 ID 去重
-// （含本次请求里已新增的行），权重与思考强度一并带入，追加到 *nextSort 指向
-// 的队尾并逐条递增。返回新增的关联条数。
-func aggregateModelRels(ctx context.Context, st *store.Store, modelID int64, sourceModelIDs []int64, nextSort *int64, now string) int {
-	added := 0
-	for _, srcID := range sourceModelIDs {
-		if srcID == modelID {
-			continue
-		}
-		if srcRow, _ := st.QueryOne(ctx, "SELECT id FROM models WHERE id = ?", srcID); srcRow == nil {
-			continue
-		}
-		for _, rel := range resolveModelRels(ctx, st, srcID, make(map[int64]bool)) {
-			if rel.ChannelModelID == nil || *rel.ChannelModelID == 0 {
-				continue
-			}
-			if rel.Enabled != nil && *rel.Enabled != 1 {
-				continue
-			}
-			// 源上已删除的渠道模型不再带入
-			if cm, _ := st.QueryOne(ctx, "SELECT id FROM channel_models WHERE id = ?", *rel.ChannelModelID); cm == nil {
-				continue
-			}
-			existing, _ := st.QueryOne(ctx, "SELECT id FROM model_channel_rels WHERE model_id=? AND channel_model_id=?", modelID, *rel.ChannelModelID)
-			if existing != nil {
-				continue
-			}
-			weight := 1
-			if rel.Weight != nil && *rel.Weight > 0 {
-				weight = clampRelWeight(*rel.Weight)
-			}
-			if _, err := st.Insert(ctx,
-				"INSERT INTO model_channel_rels (model_id, channel_model_id, weight, enabled, sort_order, reasoning_effort, created_at) VALUES (?, ?, ?, 1, ?, ?, ?)",
-				modelID, *rel.ChannelModelID, weight, *nextSort, rel.ReasoningEffort, now); err == nil {
-				added++
-				*nextSort++
-			}
-		}
-		for _, grel := range resolveModelGroupRels(ctx, st, srcID, make(map[int64]bool)) {
-			if grel.GroupID == nil || *grel.GroupID == 0 {
-				continue
-			}
-			if grel.Enabled != nil && *grel.Enabled != 1 {
-				continue
-			}
-			if st.QueryOneOrZero(ctx, "SELECT id FROM model_groups WHERE id=?", *grel.GroupID) == nil {
-				continue
-			}
-			existing, _ := st.QueryOne(ctx, "SELECT id FROM model_group_rels WHERE model_id=? AND group_id=?", modelID, *grel.GroupID)
-			if existing != nil {
-				continue
-			}
-			weight := 1
-			if grel.Weight != nil && *grel.Weight > 0 {
-				weight = clampRelWeight(*grel.Weight)
-			}
-			if _, err := st.Insert(ctx,
-				"INSERT INTO model_group_rels (model_id, group_id, weight, enabled, sort_order, reasoning_effort, created_at) VALUES (?, ?, ?, 1, ?, ?, ?)",
-				modelID, *grel.GroupID, weight, *nextSort, grel.ReasoningEffort, now); err == nil {
-				added++
-				*nextSort++
-			}
+// resolveExistingEntryModelIDs 返回当前模型已经引用的入口模型 ID（按关联顺序）。
+func resolveExistingEntryModelIDs(ctx context.Context, st *store.Store, modelID int64) []int64 {
+	rows, _ := st.Query(ctx, "SELECT source_model_id FROM model_entry_rels WHERE model_id = ? ORDER BY sort_order ASC, created_at ASC", modelID)
+	out := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		if id := r.I64("source_model_id", 0); id != 0 {
+			out = append(out, id)
 		}
 	}
-	return added
+	return out
+}
+
+// validateEntryModelAdditions 校验「入口模型 -> 入口模型」引用关联的新增请求。
+// 返回实际要新增（去重、剔除已存在）的源模型 ID；任一候选不存在/被禁用/会形成
+// 环路都整体拒绝，避免只写入一半。
+func validateEntryModelAdditions(ctx context.Context, st *store.Store, modelID int64, rawIDs []int64) ([]int64, string) {
+	seen := make(map[int64]bool, len(rawIDs))
+	ids := make([]int64, 0, len(rawIDs))
+	for _, srcID := range rawIDs {
+		if srcID == 0 || seen[srcID] {
+			continue
+		}
+		seen[srcID] = true
+		if srcID == modelID {
+			return nil, "不能将入口模型关联到自身"
+		}
+		row, err := st.QueryOne(ctx, "SELECT model_name, enabled FROM models WHERE id = ?", srcID)
+		if err != nil {
+			return nil, "所选入口模型不存在"
+		}
+		if row.Int("enabled", 1) != 1 {
+			return nil, fmt.Sprintf("入口模型「%s」已禁用，无法关联", row.Str("model_name"))
+		}
+		// 已关联过则幂等跳过，不计入新增。
+		if st.QueryOneOrZero(ctx, "SELECT id FROM model_entry_rels WHERE model_id=? AND source_model_id=?", modelID, srcID) != nil {
+			continue
+		}
+		ids = append(ids, srcID)
+	}
+	if len(ids) == 0 {
+		return nil, ""
+	}
+	extra := map[int64][]int64{}
+	for _, srcID := range ids {
+		extra[modelID] = append(extra[modelID], srcID)
+	}
+	for _, srcID := range ids {
+		if !modelReaches(ctx, st, srcID, modelID, map[int64]bool{}, extra) {
+			continue
+		}
+		row, _ := st.QueryOne(ctx, "SELECT model_name FROM models WHERE id = ?", srcID)
+		name := ""
+		if row != nil {
+			name = row.Str("model_name")
+		}
+		if name == "" {
+			name = fmt.Sprintf("#%d", srcID)
+		}
+		return nil, fmt.Sprintf("入口模型「%s」与当前模型会形成循环引用，无法关联", name)
+	}
+	return ids, ""
+}
+
+// modelReaches 判断 from 是否能沿「有效路由依赖」到达 target。
+//
+// 依赖口径与路由一致：继承模式只看 inherit_from_model_id（入口模型引用在继承
+// 模式下被忽略）；自添加模式沿 model_entry_rels 的源模型继续查找。extra 用于
+// 新增引用时把尚未写库的计划边一起纳入判断，从而可以一次性校验整批新增。
+// visiting 按路径回溯（defer delete），避免共享子模型被误判成环。
+func modelReaches(ctx context.Context, st *store.Store, from, target int64, visiting map[int64]bool, extra map[int64][]int64) bool {
+	if from == 0 {
+		return false
+	}
+	if from == target {
+		return true
+	}
+	if visiting[from] {
+		return false
+	}
+	visiting[from] = true
+	defer delete(visiting, from)
+
+	row, err := st.QueryOne(ctx, "SELECT rel_mode, inherit_from_model_id FROM models WHERE id = ?", from)
+	if err != nil {
+		return false
+	}
+	if row.Str("rel_mode") == "inherit" {
+		if src := row.I64Ptr("inherit_from_model_id"); src != nil {
+			return modelReaches(ctx, st, *src, target, visiting, extra)
+		}
+		return false
+	}
+	for _, next := range extra[from] {
+		if modelReaches(ctx, st, next, target, visiting, extra) {
+			return true
+		}
+	}
+	rows, _ := st.Query(ctx, "SELECT source_model_id FROM model_entry_rels WHERE model_id = ?", from)
+	for _, r := range rows {
+		if modelReaches(ctx, st, r.I64("source_model_id", 0), target, visiting, extra) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveModelEntryRels lists one entry model's entry-model references (inherit
+// aware), enriched with the source model's display fields and a member summary.
+func resolveModelEntryRels(ctx context.Context, st *store.Store, modelID int64, visited map[int64]bool) []models.ModelEntryRel {
+	if visited[modelID] {
+		return nil
+	}
+	visited[modelID] = true
+	defer delete(visited, modelID)
+
+	mdl, err := st.QueryOne(ctx, "SELECT * FROM models WHERE id = ?", modelID)
+	if err != nil {
+		return nil
+	}
+	m := store.RowToModel(mdl)
+	if derefStr(m.RelMode, "") == "inherit" && m.InheritFromModelID != nil {
+		return resolveModelEntryRels(ctx, st, *m.InheritFromModelID, visited)
+	}
+
+	rows, _ := st.Query(ctx,
+		`SELECT rel.*, m.model_name AS source_model_name, m.strategy AS source_model_strategy,
+		        m.enabled AS source_model_enabled
+		   FROM model_entry_rels rel
+		   JOIN models m ON m.id = rel.source_model_id
+		  WHERE rel.model_id = ?
+		  ORDER BY rel.sort_order ASC, rel.created_at ASC`, modelID)
+	out := make([]models.ModelEntryRel, 0, len(rows))
+	for _, r := range rows {
+		rel := store.RowToModelEntryRel(r)
+		if rel.SourceModelID == nil || *rel.SourceModelID == 0 {
+			continue
+		}
+		summary := entryModelSummaryOf(ctx, st, *rel.SourceModelID)
+		rel.MemberCount = models.Int(summary.total)
+		rel.AvailableCount = models.Int(summary.routable)
+		rel.BrokenCount = models.Int(summary.brokenCount)
+		rel.Input = summary.input
+		rel.MaxContextLength = summary.maxContext
+		rel.TTFTMs = summary.ttftMs
+		rel.SampleCount = summary.sampleCount
+		rel.OutputSpeed = summary.outputSpeed
+		if summary.breakerAggregate == "all" {
+			rel.CircuitBroken = models.Int(1)
+			if summary.breakerScope != "" {
+				rel.CircuitBrokenScope = models.Str(summary.breakerScope)
+			}
+		}
+		rel.MemberModelNames = summary.modelNames
+		out = append(out, rel)
+	}
+	return out
+}
+
+// channelModelRoutableExpr 是「静态可路由」判定，口径与 relay 的
+// expandChannelModel 一致：渠道模型启用 + 渠道启用 + 有可用 Key（绑定 Key 需
+// 该 Key 启用；未绑定则渠道下至少一枚启用 Key）。SQL 里需要别名 cm / c。
+const channelModelRoutableExpr = `cm.enabled = 1 AND c.enabled = 1
+	AND ((cm.channel_api_key_id IS NOT NULL AND EXISTS (
+	        SELECT 1 FROM channel_api_keys k
+	         WHERE k.id = cm.channel_api_key_id AND k.enabled = 1))
+	  OR (cm.channel_api_key_id IS NULL AND EXISTS (
+	        SELECT 1 FROM channel_api_keys k
+	         WHERE k.channel_id = cm.channel_id AND k.enabled = 1)))`
+
+// entryModelSummaryOf 汇总一个入口模型当前生效关联里的渠道模型，供引用行展示。
+// 口径与小组行一致：total 是有效渠道模型引用数（含不可用），routable 是静态
+// 可路由数；性能与熔断摘要只统计可路由成员。
+func entryModelSummaryOf(ctx context.Context, st *store.Store, modelID int64) groupMemberSummary {
+	refs, total := collectEffectiveMemberRefs(ctx, st, modelID, map[int64]bool{})
+	sum := summarizeRoutableMembers(ctx, st, refs)
+	return groupMemberSummary{
+		total:            total,
+		routable:         sum.routable,
+		input:            sum.input,
+		maxContext:       sum.maxContext,
+		modelNames:       sum.modelNames,
+		ttftMs:           sum.ttftMs,
+		sampleCount:      sum.sampleCount,
+		outputSpeed:      sum.outputSpeed,
+		breakerAggregate: sum.breakerAggregate,
+		brokenCount:      sum.brokenCount,
+		breakerScope:     sum.breakerScope,
+	}
+}
+
+// collectEffectiveMemberRefs 收集一个入口模型沿继承链/嵌套引用展开后的有效
+// 渠道模型引用（只保留静态可路由的），并返回有效引用总数。重复引用（同一渠道
+// 模型出现在多个小组/引用里）按出现次数计入 total，与候选队列的口径一致。
+func collectEffectiveMemberRefs(ctx context.Context, st *store.Store, modelID int64, visiting map[int64]bool) ([]groupMemberRef, int) {
+	if modelID == 0 || visiting[modelID] {
+		return nil, 0
+	}
+	visiting[modelID] = true
+	defer delete(visiting, modelID)
+
+	mdl, err := st.QueryOne(ctx, "SELECT rel_mode, inherit_from_model_id, enabled FROM models WHERE id = ?", modelID)
+	if err != nil || mdl.Int("enabled", 1) != 1 {
+		return nil, 0
+	}
+	if mdl.Str("rel_mode") == "inherit" {
+		if src := mdl.I64Ptr("inherit_from_model_id"); src != nil {
+			return collectEffectiveMemberRefs(ctx, st, *src, visiting)
+		}
+		return nil, 0
+	}
+
+	var refs []groupMemberRef
+	total := 0
+
+	directRows, _ := st.Query(ctx,
+		`SELECT cm.id, cm.channel_id, cm.model_name, cm.input, cm.context_length, c.name AS channel_name,
+		        `+channelModelRoutableExpr+` AS routable
+		   FROM model_channel_rels rel
+		   JOIN channel_models cm ON cm.id = rel.channel_model_id
+		   LEFT JOIN channels c ON c.id = cm.channel_id
+		  WHERE rel.model_id = ? AND rel.enabled = 1
+		  ORDER BY rel.sort_order ASC, rel.created_at ASC`, modelID)
+	for _, r := range directRows {
+		total++
+		if r.Int("routable", 0) == 1 {
+			refs = append(refs, channelRefFromRow(r))
+		}
+	}
+
+	groupRows, _ := st.Query(ctx,
+		`SELECT cm.id, cm.channel_id, cm.model_name, cm.input, cm.context_length, c.name AS channel_name,
+		        `+channelModelRoutableExpr+` AS routable
+		   FROM model_group_rels rel
+		   JOIN model_groups g ON g.id = rel.group_id AND g.enabled = 1
+		   JOIN model_group_members memb ON memb.group_id = rel.group_id AND memb.enabled = 1
+		   JOIN channel_models cm ON cm.id = memb.channel_model_id
+		   LEFT JOIN channels c ON c.id = cm.channel_id
+		  WHERE rel.model_id = ? AND rel.enabled = 1
+		  ORDER BY rel.sort_order ASC, rel.created_at ASC, memb.sort_order ASC, memb.id ASC`, modelID)
+	for _, r := range groupRows {
+		total++
+		if r.Int("routable", 0) == 1 {
+			refs = append(refs, channelRefFromRow(r))
+		}
+	}
+
+	entryRows, _ := st.Query(ctx,
+		`SELECT rel.source_model_id, m.enabled
+		   FROM model_entry_rels rel
+		   JOIN models m ON m.id = rel.source_model_id
+		  WHERE rel.model_id = ? AND rel.enabled = 1
+		  ORDER BY rel.sort_order ASC, rel.created_at ASC`, modelID)
+	for _, r := range entryRows {
+		if r.Int("enabled", 1) != 1 {
+			continue
+		}
+		nestedRefs, nestedTotal := collectEffectiveMemberRefs(ctx, st, r.I64("source_model_id", 0), visiting)
+		total += nestedTotal
+		refs = append(refs, nestedRefs...)
+	}
+	return refs, total
+}
+
+func channelRefFromRow(r store.Row) groupMemberRef {
+	return groupMemberRef{
+		cmID:          r.I64("id", 0),
+		chID:          r.I64("channel_id", 0),
+		channelName:   r.Str("channel_name"),
+		modelName:     r.Str("model_name"),
+		input:         r.Str("input"),
+		contextLength: r.I64("context_length", 0),
+	}
 }
 
 // groupMemberSummary 汇总一个小组的成员能力摘要，供入口模型关联列表展示。
@@ -1723,9 +2075,9 @@ func findCycleClosing(ctx context.Context, st *store.Store, fromModelID int64, v
 	return findCycleClosing(ctx, st, next, visited)
 }
 
-// parseRelRef 解析前端提交的关联引用。两类关联共用一套排序接口，
-// 用前缀区分来源："cm:<id>" = model_channel_rels，"g:<id>" = model_group_rels；
-// 裸数字视为渠道模型关联（兼容旧版前端）。
+// parseRelRef 解析前端提交的关联引用。多类关联共用一套排序接口，
+// 用前缀区分来源：\"cm:<id>\" = model_channel_rels，\"g:<id>\" = model_group_rels，
+// \"m:<id>\" = model_entry_rels；裸数字视为渠道模型关联（兼容旧版前端）。
 func parseRelRef(v any) (kind string, id int64) {
 	switch x := v.(type) {
 	case float64:
@@ -1741,7 +2093,7 @@ func parseRelRef(v any) (kind string, id int64) {
 			if err != nil || n <= 0 {
 				return "", 0
 			}
-			if kind != "g" {
+			if kind != "g" && kind != "m" {
 				kind = "cm"
 			}
 			return kind, n
@@ -1775,9 +2127,9 @@ func normalizeRuleStrategy(s string) string {
 	return "sticky"
 }
 
-// applyCombinedRelOrder 按提交顺序给两类关联统一编号：序号写入各自的 sort_order，
-// 路由时再按同一序号空间合并成候选队列，因此入口模型列表里直连关联与小组的
-// 前后顺序就是实际尝试顺序。
+// applyCombinedRelOrder 按提交顺序给多类关联统一编号：序号写入各自的 sort_order，
+// 路由时再按同一序号空间合并成候选队列，因此入口模型列表里直连关联、小组与
+// 入口模型引用的前后顺序就是实际尝试顺序。
 func applyCombinedRelOrder(ctx context.Context, st *store.Store, refs []string) {
 	order := 0
 	for _, ref := range refs {
@@ -1788,6 +2140,8 @@ func applyCombinedRelOrder(ctx context.Context, st *store.Store, refs []string) 
 		switch kind {
 		case "g":
 			st.Exec(ctx, "UPDATE model_group_rels SET sort_order=? WHERE id=?", order, id)
+		case "m":
+			st.Exec(ctx, "UPDATE model_entry_rels SET sort_order=? WHERE id=?", order, id)
 		default:
 			st.Exec(ctx, "UPDATE model_channel_rels SET sort_order=? WHERE id=?", order, id)
 		}

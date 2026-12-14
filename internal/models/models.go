@@ -267,6 +267,40 @@ type ModelGroupRel struct {
 	MemberModelNames []string `json:"memberModelNames"`
 }
 
+// ModelEntryRel mirrors model_entry_rels：入口模型 -> 入口模型的引用关联。
+// 引用只保存源模型 ID，路由时实时展开源模型当前生效的关联（沿继承链解析），
+// 源模型之后修改关联会自动跟随，因此这里没有复制出来的快照行。它与
+// model_channel_rels / model_group_rels 共用同一 sort_order 序号空间。
+type ModelEntryRel struct {
+	ID              int64   `json:"id"`
+	ModelID         *int64  `json:"modelId"`
+	SourceModelID   *int64  `json:"sourceModelId"`
+	SortOrder       *int    `json:"sortOrder"`
+	Weight          *int    `json:"weight"`
+	ReasoningEffort *string `json:"reasoningEffort"`
+	Enabled         *int    `json:"enabled"`
+	CreatedAt       APITime `json:"createdAt"`
+	// 展示字段：被引用的源入口模型自身。
+	SourceModelName     *string `json:"sourceModelName"`
+	SourceModelStrategy *string `json:"sourceModelStrategy"`
+	SourceModelEnabled  *int    `json:"sourceModelEnabled"`
+	// 以下摘要与小组行同口径：按源模型当前生效关联里「静态可路由」的渠道模型
+	// 统计（渠道模型启用 + 渠道启用 + 有可用 Key）。MemberCount 是有效渠道模型
+	// 引用总数，AvailableCount 是其中可路由的数量。
+	MemberCount        *int     `json:"memberCount"`
+	AvailableCount     *int     `json:"availableCount"`
+	BrokenCount        *int     `json:"brokenCount"`
+	Input              *string  `json:"input"`
+	MaxContextLength   *int64   `json:"maxContextLength"`
+	TTFTMs             *int64   `json:"ttftMs"`
+	SampleCount        *int     `json:"sampleCount"`
+	OutputSpeed        *float64 `json:"outputSpeed"`
+	CircuitBroken      *int     `json:"circuitBroken"`
+	CircuitBrokenScope *string  `json:"circuitBrokenScope"`
+	// MemberModelNames 是源模型有效渠道模型的上游模型名（去重、按关联顺序）。
+	MemberModelNames []string `json:"memberModelNames"`
+}
+
 // CircuitBreakerConfig mirrors circuit_breaker_configs.
 type CircuitBreakerConfig struct {
 	ID                   int64   `json:"id"`

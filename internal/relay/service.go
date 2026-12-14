@@ -81,12 +81,14 @@ func (r *RouteResolver) ResolveModelID(ctx context.Context, modelName string) in
 // filters are applied here; circuit-broken candidates still enter the list and
 // are skipped by the routing loop so each skip is visible in the request log.
 //
-// 候选来源有两类，按 sort_order 合并成一条队列：
+// 候选来源有三类，按 sort_order 合并成一条队列，展平后顺序即尝试顺序：
 //   - 直接关联的渠道模型（model_channel_rels）
 //   - 关联的模型小组（model_group_rels）：组内成员按小组自己的策略排序后
 //     展平到该位置，使小组成为入口模型的一层子路由
+//   - 关联的入口模型（model_entry_rels）：引用式关联，路由时实时解析源模型
+//     当前生效的条目（沿继承链），再按源模型自己的策略排序后整段展平到该位置
 //
-// 展平后候选顺序即为尝试顺序，入口模型的 balancer 不再二次打乱（见 core 循环）。
+// 入口模型的 balancer 不再二次打乱（见 core 循环）。
 func (r *RouteResolver) BuildCandidates(ctx context.Context, req *InternalRequest) []RoutingCandidate {
 	modelID, strategy := r.resolveEntryModel(ctx, req.Model)
 	if modelID == 0 {
@@ -97,21 +99,43 @@ func (r *RouteResolver) BuildCandidates(ctx context.Context, req *InternalReques
 	if len(entries) == 0 {
 		return nil
 	}
-	// 入口模型策略作用于「条目」（直连关联 / 小组整体），小组在队列中保持连续。
-	// 注意继承模式下策略取自入口模型本身（与候选来源的继承无关）。
+	// 入口模型策略作用于「条目」（直连关联 / 小组 / 入口模型整体），复合条目
+	// 在队列中保持连续。继承模式下策略取自入口模型本身（与候选来源的继承无关）。
 	strategy = normalizeModelStrategy(strategy)
 
-	// stickyKey 供入口模型粘性排序与组内/规则内粘性排序共用；仅在确实需要哈希时
-	// 计算（入口模型为粘性策略，或队列中存在粘性小组/粘性规则），避免每个请求
-	// 都做前缀哈希。
+	// stickyKey 供入口模型粘性排序与组内/嵌套入口模型粘性排序共用；仅在确实
+	// 需要哈希时计算，避免每个请求都做前缀哈希。
 	stickyKey := ""
-	if strategy == ModelStrategySticky || hasStickyGroup(entries) {
+	if strategy == ModelStrategySticky || entriesNeedStickyKey(entries) {
 		stickyKey = StickyKey(req)
 	}
-	entries = orderEntries(strategy, entries, modelID, stickyKey)
+	return r.flattenEntries(ctx, entries, modelID, strategy, stickyKey)
+}
 
+// flattenEntries orders one model's entries by its own strategy and expands them
+// into a flat candidate queue. Nested entry models are resolved recursively with
+// their own strategy, so a referenced model keeps its sub-routing semantics at
+// the position where the parent references it.
+func (r *RouteResolver) flattenEntries(ctx context.Context, entries []routingEntry, modelID int64, strategy, stickyKey string) []RoutingCandidate {
+	ordered := orderEntries(normalizeModelStrategy(strategy), entries, modelID, stickyKey)
 	var candidates []RoutingCandidate
-	for _, e := range entries {
+	for _, e := range ordered {
+		if e.isEntryModel {
+			nested := r.flattenEntries(ctx, e.nestedEntries, e.entryModelID, e.entryStrategy, stickyKey)
+			if len(nested) == 0 {
+				continue
+			}
+			// 引用关联的默认思考强度与小组关联同义：只回填到自身未配置思考强度
+			// 的候选上，候选自己配置的值优先。
+			for i := range nested {
+				if e.entryReasoningEffort != nil &&
+					(nested[i].ReasoningEffort == nil || *nested[i].ReasoningEffort == "") {
+					nested[i].ReasoningEffort = e.entryReasoningEffort
+				}
+			}
+			candidates = append(candidates, nested...)
+			continue
+		}
 		if e.isGroup {
 			groupCandidates, weights := r.groupMemberCandidates(ctx, e.groupID)
 			if len(groupCandidates) == 0 {
@@ -157,12 +181,18 @@ func (r *RouteResolver) resolveEntryModel(ctx context.Context, modelName string)
 	return row.I64("id", 0), normalizeModelStrategy(row.Str("strategy"))
 }
 
-// hasStickyGroup reports whether the entry queue contains a sticky group (its
-// member ordering needs the request's session fingerprint).
-func hasStickyGroup(entries []routingEntry) bool {
+// entriesNeedStickyKey reports whether any entry in the queue (recursively) needs
+// the request's session fingerprint: a sticky group or a nested entry model that
+// is sticky itself / contains one.
+func entriesNeedStickyKey(entries []routingEntry) bool {
 	for _, e := range entries {
 		if e.isGroup && normalizeGroupStrategy(e.groupStrategy) == GroupStrategySticky {
 			return true
+		}
+		if e.isEntryModel {
+			if normalizeModelStrategy(e.entryStrategy) == ModelStrategySticky || entriesNeedStickyKey(e.nestedEntries) {
+				return true
+			}
 		}
 	}
 	return false
@@ -256,7 +286,8 @@ func (r *RouteResolver) expandChannelModel(ctx context.Context, ref channelModel
 }
 
 // routingEntry is one slot in the entry model's candidate queue: either a single
-// channel model relation or a whole group (to be flattened at that position).
+// channel model relation, a whole group, or a referenced entry model (to be
+// flattened at that position).
 type routingEntry struct {
 	isGroup       bool
 	groupID       int64
@@ -269,26 +300,41 @@ type routingEntry struct {
 	// 条目参与入口模型哈希环的份额。组内成员的权重由 groupMemberCandidates
 	// 单独维护，不在这里使用。
 	groupWeight int
-	sortOrder   int
-	candidates  []RoutingCandidate
+	// isEntryModel 表示该条目是「入口模型 -> 入口模型」的引用关联。nestedEntries
+	// 是源模型当前生效的条目（已在解析时沿继承链展开），flattenEntries 会按
+	// entryStrategy 再排序后整段拼接，语义与小组一致。
+	isEntryModel         bool
+	entryModelID         int64
+	entryStrategy        string
+	entryReasoningEffort *string
+	entryWeight          int
+	nestedEntries        []routingEntry
+	sortOrder            int
+	candidates           []RoutingCandidate
 }
 
-// resolveRoutingEntries merges model_channel_rels and model_group_rels of one
-// entry model into a single sort_order-ordered queue, expanding inheritance the
-// same way resolveRels did. Group entries are flattened afterwards by
-// BuildCandidates (they need the request for the sticky prefix hash).
-func (r *RouteResolver) resolveRoutingEntries(ctx context.Context, modelID int64, visited map[int64]bool) []routingEntry {
-	if modelID == 0 || visited[modelID] {
+// resolveRoutingEntries merges model_channel_rels, model_group_rels and
+// model_entry_rels of one entry model into a single sort_order-ordered queue,
+// expanding inheritance the same way resolveRels does. Group entries and nested
+// entry models are flattened afterwards by flattenEntries (they need the request
+// for the sticky prefix hash).
+//
+// visiting is path-scoped and unmarked on return: a diamond reference may expand
+// a shared model twice (matching how two groups may contain the same channel
+// model), while a true cycle is cut off instead of recursing forever.
+func (r *RouteResolver) resolveRoutingEntries(ctx context.Context, modelID int64, visiting map[int64]bool) []routingEntry {
+	if modelID == 0 || visiting[modelID] {
 		return nil
 	}
-	visited[modelID] = true
+	visiting[modelID] = true
+	defer delete(visiting, modelID)
 	md, _ := r.Store.QueryOne(ctx, "SELECT id, rel_mode, inherit_from_model_id FROM models WHERE id = ?", modelID)
 	if md == nil {
 		return nil
 	}
 	if md.Str("rel_mode") == "inherit" {
 		if v := md.I64Ptr("inherit_from_model_id"); v != nil {
-			return r.resolveRoutingEntries(ctx, *v, visited)
+			return r.resolveRoutingEntries(ctx, *v, visiting)
 		}
 	}
 
@@ -330,6 +376,33 @@ func (r *RouteResolver) resolveRoutingEntries(ctx context.Context, modelID int64
 			groupStrategy:        normalizeGroupStrategy(row.Str("strategy")),
 			groupReasoningEffort: row.StrPtr("reasoning_effort"),
 			groupWeight:          normalizeWeight(row.Int("weight", 1)),
+			sortOrder:            row.Int("sort_order", 0),
+		})
+	}
+
+	// 入口模型引用：只保存源模型 ID，路由时实时解析其当前生效的条目。
+	// 源模型被禁用时跳过（与小组禁用一致），避免引用关掉的入口模型继续出候选。
+	entryRows, _ := r.Store.Query(ctx,
+		`SELECT rel.sort_order, rel.reasoning_effort, rel.weight, m.id, m.strategy, m.enabled
+		   FROM model_entry_rels rel
+		   JOIN models m ON m.id = rel.source_model_id
+		  WHERE rel.model_id = ? AND rel.enabled = 1
+		  ORDER BY rel.sort_order ASC, rel.created_at ASC`, modelID)
+	for _, row := range entryRows {
+		if row.Int("enabled", 1) != 1 {
+			continue
+		}
+		nested := r.resolveRoutingEntries(ctx, row.I64("id", 0), visiting)
+		if len(nested) == 0 {
+			continue
+		}
+		entries = append(entries, routingEntry{
+			isEntryModel:         true,
+			entryModelID:         row.I64("id", 0),
+			entryStrategy:        row.Str("strategy"),
+			entryReasoningEffort: row.StrPtr("reasoning_effort"),
+			entryWeight:          normalizeWeight(row.Int("weight", 1)),
+			nestedEntries:        nested,
 			sortOrder:            row.Int("sort_order", 0),
 		})
 	}

@@ -133,6 +133,8 @@ export const modelApi = {
       rels: ModelChannelRel[]
       /** 关联的模型小组（与 rels 共用 sort_order 序号空间） */
       groupRels?: ModelGroupRel[]
+      /** 关联的入口模型（引用式，路由时实时展开；与 rels 共用 sort_order 序号空间） */
+      entryRels?: ModelEntryRel[]
       availableModels: any[]
       /** 可关联的模型小组（未关联且启用） */
       availableGroups?: AvailableModelGroup[]
@@ -145,6 +147,12 @@ export const modelApi = {
    */
   getInheritableModels(id: number) {
     return http.get<CustomModel[]>(`/models/${id}/inheritable`)
+  },
+  /**
+   * 获取可新增为「入口模型引用」的候选（启用、未关联、不会形成环路）
+   */
+  getEntryModelCandidates(id: number) {
+    return http.get<CustomModel[]>(`/models/${id}/entry-candidates`)
   },
   /**
    * 切换关联模式。
@@ -168,18 +176,21 @@ export const modelApi = {
     return http.post<{ success: boolean; count: number; error?: string }>(`/models/${modelId}/rels`, { channelModelIds, sortedRelIds })
   },
   /**
-   * 入口模型聚合：把其它入口模型当前生效的关联（渠道模型 + 小组，含继承链解析）
-   * 一次性复制到当前模型（快照，之后两边互不影响），按渠道模型/小组去重。
+   * 入口模型引用：把所选入口模型作为一条关联加入当前模型（只保存源模型 ID，
+   * 路由时实时展开，源模型之后修改关联会自动跟随）。
    */
-  aggregateRels(modelId: number, sourceModelIds: number[]) {
-    return http.post<{ success: boolean; count: number; error?: string }>(`/models/${modelId}/rels`, { sourceModelIds })
+  addEntryModelRels(modelId: number, entryModelIds: number[]) {
+    return http.post<{ success: boolean; count: number; error?: string }>(`/models/${modelId}/rels`, { entryModelIds })
+  },
+  removeEntryRel(relId: number) {
+    return http.delete<{ success: boolean; error?: string }>(`/models/entry-rels/${relId}`)
   },
   removeRel(relId: number) {
     return http.delete<{ success: boolean; error?: string }>(`/models/rels/${relId}`)
   },
   /**
    * 批量删除关联（仅自添加模式）。后端整体校验：任一关联不存在或处于继承模式则全部不删除。
-   * relIds 接受 "cm:<id>" / "g:<id>" / "r:<id>" 前缀引用（裸数字按渠道模型关联处理）。
+   * relIds 接受 "cm:<id>" / "g:<id>" / "m:<id>" / "r:<id>" 前缀引用（裸数字按渠道模型关联处理）。
    */
   batchRemoveRels(relIds: (number | string)[]) {
     return http.post<{ success: boolean; count: number; error?: string }>('/models/rels/batch-delete', { relIds })
@@ -187,7 +198,7 @@ export const modelApi = {
   updateRelSort(relId: number, sortOrder: number) {
     return http.put<{ success: boolean; error?: string }>(`/models/rels/${relId}/sort`, { sortOrder })
   },
-  /** sortedRelIds 接受混合引用（"cm:<id>" / "g:<id>"，裸数字按渠道模型关联处理） */
+  /** sortedRelIds 接受混合引用（"cm:<id>" / "g:<id>" / "m:<id>"，裸数字按渠道模型关联处理） */
   batchUpdateSortOrders(sortedRelIds: (number | string)[]) {
     return http.put<{ success: boolean; error?: string }>('/models/rels/sort', { sortedRelIds })
   },
@@ -205,6 +216,14 @@ export const modelApi = {
   /** 入口模型 -> 小组 关联的粘性权重（1-1000）：小组整体在入口哈希环上的份额 */
   updateGroupRelWeight(relId: number, weight: number) {
     return http.put<{ success: boolean; error?: string }>(`/models/group-rels/${relId}/weight`, { weight })
+  },
+  /** 入口模型引用关联的默认思考强度（嵌套候选未单独配置时生效） */
+  updateEntryRelReasoningEffort(relId: number, reasoningEffort: string | null) {
+    return http.put<{ success: boolean; error?: string }>(`/models/entry-rels/${relId}/reasoning-effort`, { reasoningEffort })
+  },
+  /** 入口模型引用关联的粘性权重（1-1000）：整段嵌套候选在入口哈希环上的份额 */
+  updateEntryRelWeight(relId: number, weight: number) {
+    return http.put<{ success: boolean; error?: string }>(`/models/entry-rels/${relId}/weight`, { weight })
   },
   /**
    * 手动解除关联的熔断状态（若渠道级熔断存在则一并解除）
@@ -269,5 +288,43 @@ export interface AvailableModelGroup {
   strategy?: string
   sticky?: number
   memberCount?: number | null
+}
+
+/**
+ * 入口模型 -> 入口模型 的引用关联（展示字段由后端补充）。
+ *
+ * 引用只保存源模型 ID，路由时实时展开源模型当前生效的关联，因此源模型之后
+ * 修改关联会自动跟随；摘要字段口径与小组行一致。
+ */
+export interface ModelEntryRel {
+  id: number
+  modelId: number
+  /** 被引用的源入口模型 ID */
+  sourceModelId: number
+  sortOrder: number
+  enabled?: number
+  /** 整段嵌套候选在入口模型粘性哈希环上的份额（1-1000，<=0 视为 1） */
+  weight?: number
+  /** 该引用关联的默认思考强度：嵌套候选未单独配置时生效 */
+  reasoningEffort?: string | null
+  sourceModelName?: string
+  sourceModelStrategy?: string
+  sourceModelEnabled?: number
+  /** 有效渠道模型引用总数 */
+  memberCount?: number
+  /** 静态可路由的渠道模型数（渠道模型启用 + 渠道启用 + 有可用 Key） */
+  availableCount?: number
+  /** 熔断的可路由成员数 */
+  brokenCount?: number
+  input?: string
+  maxContextLength?: number | null
+  ttftMs?: number | null
+  sampleCount?: number | null
+  outputSpeed?: number | null
+  /** 1 = 可路由成员全部熔断 */
+  circuitBroken?: number
+  circuitBrokenScope?: 'model' | 'channel' | 'both' | null
+  /** 有效渠道模型的上游模型名（去重、按关联顺序） */
+  memberModelNames?: string[]
 }
 

@@ -1,7 +1,7 @@
 ﻿import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises, DOMWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import type { ModelChannelRel, ModelGroupRel } from '@/api/model'
+import type { ModelChannelRel, ModelGroupRel, ModelEntryRel } from '@/api/model'
 
 /**
  * 入口模型关联页「模型小组行」的渲染测试。
@@ -21,7 +21,11 @@ const updateGroupRelEffortMock = vi.fn()
 const updateGroupRelWeightMock = vi.fn()
 const updateRelWeightMock = vi.fn()
 const getInheritableModelsMock = vi.fn()
-const aggregateRelsMock = vi.fn()
+const getEntryModelCandidatesMock = vi.fn()
+const addEntryModelRelsMock = vi.fn()
+const removeEntryRelMock = vi.fn()
+const updateEntryRelWeightMock = vi.fn()
+const updateEntryRelEffortMock = vi.fn()
 const batchAddRelsMock = vi.fn()
 const addRuleRelMock = vi.fn()
 const updateRuleRelMock = vi.fn()
@@ -31,8 +35,13 @@ vi.mock('@/api/model', () => ({
   modelApi: {
     getRels: (...a: unknown[]) => getRelsMock(...a),
     getInheritableModels: (...a: unknown[]) => getInheritableModelsMock(...a),
+    getEntryModelCandidates: (...a: unknown[]) => getEntryModelCandidatesMock(...a),
+    addEntryModelRels: (...a: unknown[]) => addEntryModelRelsMock(...a),
+    removeEntryRel: (...a: unknown[]) => removeEntryRelMock(...a),
+    updateEntryRelWeight: (...a: unknown[]) => updateEntryRelWeightMock(...a),
+    updateEntryRelReasoningEffort: (...a: unknown[]) => updateEntryRelEffortMock(...a),
     batchAddRels: (...a: unknown[]) => batchAddRelsMock(...a),
-    aggregateRels: (...a: unknown[]) => aggregateRelsMock(...a),
+    
     addRuleRel: (...a: unknown[]) => addRuleRelMock(...a),
     updateRuleRel: (...a: unknown[]) => updateRuleRelMock(...a),
     removeRuleRel: (...a: unknown[]) => removeRuleRelMock(...a),
@@ -95,6 +104,24 @@ function makeGroupRel(over: Partial<ModelGroupRel> & { id: number; groupId: numb
   } as ModelGroupRel
 }
 
+function makeEntryRel(over: Partial<ModelEntryRel> & { id: number; sourceModelId: number }): ModelEntryRel {
+  return {
+    modelId: 1,
+    sortOrder: 0,
+    weight: 1,
+    sourceModelName: 'nested-entry',
+    sourceModelStrategy: 'failover',
+    sourceModelEnabled: 1,
+    memberCount: 3,
+    availableCount: 2,
+    brokenCount: 0,
+    input: 'text,image',
+    maxContextLength: 128000,
+    memberModelNames: ['nested-a', 'nested-b'],
+    ...over,
+  } as ModelEntryRel
+}
+
 /** 测试里预设了 getRelsMock 时跳过默认 payload（inherit 用例需要自定义 relMode）。 */
 let getRelsPreset = false
 
@@ -109,12 +136,13 @@ async function mountRels(rels: ModelChannelRel[], groupRels: ModelGroupRel[]) {
   return wrapper
 }
 
-function relsPayload(rels: ModelChannelRel[], groupRels: ModelGroupRel[], relMode: string) {
+function relsPayload(rels: ModelChannelRel[], groupRels: ModelGroupRel[], relMode: string, entryRels: ModelEntryRel[] = []) {
   return {
     data: {
       model: { id: 1, modelName: 'entry', relMode, ...(relMode === 'inherit' ? { inheritFromModelId: 5 } : {}) },
       rels,
       groupRels,
+      entryRels,
       availableModels: [],
       availableGroups: [],
       inheritFromModelName: relMode === 'inherit' ? 'parent' : null,
@@ -141,8 +169,14 @@ describe('入口模型关联页 - 小组行渲染', () => {
     updateRelWeightMock.mockResolvedValue({ data: { success: true } })
     getInheritableModelsMock.mockReset()
     getInheritableModelsMock.mockResolvedValue({ data: [] })
-    aggregateRelsMock.mockReset()
-    aggregateRelsMock.mockResolvedValue({ data: { success: true, count: 0 } })
+    getEntryModelCandidatesMock.mockReset()
+    getEntryModelCandidatesMock.mockResolvedValue({ data: [] })
+    addEntryModelRelsMock.mockReset()
+    addEntryModelRelsMock.mockResolvedValue({ data: { success: true, count: 0 } })
+    updateEntryRelWeightMock.mockReset()
+    updateEntryRelWeightMock.mockResolvedValue({ data: { success: true } })
+    updateEntryRelEffortMock.mockReset()
+    updateEntryRelEffortMock.mockResolvedValue({ data: { success: true } })
     batchAddRelsMock.mockReset()
     batchAddRelsMock.mockResolvedValue({ data: { success: true, count: 0 } })
   })
@@ -361,14 +395,93 @@ describe('入口模型关联页 - 小组行渲染', () => {
   })
 })
 
+describe('入口模型关联页 - 入口模型引用行', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    getRelsMock.mockReset()
+    updateEntryRelWeightMock.mockReset()
+    updateEntryRelWeightMock.mockResolvedValue({ data: { success: true } })
+    updateEntryRelEffortMock.mockReset()
+    updateEntryRelEffortMock.mockResolvedValue({ data: { success: true } })
+    removeEntryRelMock.mockReset()
+    removeEntryRelMock.mockResolvedValue({ data: { success: true } })
+  })
+
+  function mountWithEntry(entry: ModelEntryRel) {
+    getRelsMock.mockResolvedValue(relsPayload([], [], 'self_add', [entry]))
+    getRelsPreset = true
+    return mountRels([], [])
+  }
+
+  it('渲染为一条引用行：权重/类型/名称/模型/输入/上下文/熔断/思考强度/删除', async () => {
+    const wrapper = await mountWithEntry(makeEntryRel({ id: 31, sourceModelId: 9, weight: 4, reasoningEffort: 'high' }))
+    const row = wrapper.find('tr.row-entry')
+    expect(row.exists()).toBe(true)
+    const tds = row.findAll('td')
+    expect(tds.length).toBe(12)
+    expect((tds[1].find('.weight-input').element as HTMLInputElement).value).toBe('4')
+    expect(tds[2].text()).toContain('入口模型')
+    expect(tds[3].find('.group-name-link').exists()).toBe(true)
+    expect(tds[3].text()).toContain('nested-entry')
+    expect(tds[4].text()).toContain('nested-a')
+    expect(tds[4].text()).toContain('nested-b')
+    expect(tds[4].text()).toContain('故障转移')
+    expect(tds[5].text()).toContain('text')
+    expect(tds[6].text()).toContain('128.0K')
+    expect(tds[9].text()).toContain('（0/3）')
+    expect((tds[10].find('.effort-select').element as HTMLInputElement).value).toBe('high')
+    expect(tds[11].text()).toContain('删除')
+  })
+
+  it('权重与思考强度修改走入口模型引用接口并回写', async () => {
+    const entry = makeEntryRel({ id: 32, sourceModelId: 10, weight: 4 })
+    const wrapper = await mountWithEntry(entry)
+    const tds = wrapper.find('tr.row-entry').findAll('td')
+
+    const weight = tds[1].find('.weight-input')
+    await weight.setValue('0')
+    await weight.trigger('change')
+    await flushPromises()
+    expect(updateEntryRelWeightMock).toHaveBeenCalledWith(32, 1)
+    expect(entry.weight).toBe(1)
+
+    const effort = tds[10].find('.effort-select')
+    await effort.setValue('xhigh')
+    await effort.trigger('change')
+    await flushPromises()
+    expect(updateEntryRelEffortMock).toHaveBeenCalledWith(32, 'xhigh')
+    expect(entry.reasoningEffort).toBe('xhigh')
+  })
+
+  it('删除按钮调用入口模型引用删除接口', async () => {
+    const wrapper = await mountWithEntry(makeEntryRel({ id: 33, sourceModelId: 11 }))
+    const deleteBtn = wrapper.find('tr.row-entry').findAll('td')[11].find('button')
+    await deleteBtn.trigger('click')
+    await flushPromises()
+    // 二次确认弹窗打开后点击确认（Dialog 通过 body Teleport 渲染）
+    const confirm = Array.from(document.body.querySelectorAll('button'))
+      .find(b => b.textContent?.includes('确定')) as HTMLButtonElement | undefined
+    expect(confirm).toBeTruthy()
+    confirm!.click()
+    await flushPromises()
+    expect(removeEntryRelMock).toHaveBeenCalledWith(33)
+  })
+})
+
 describe('入口模型关联页 - 添加栏（类型下拉 + 过滤选择）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     getRelsMock.mockReset()
     getInheritableModelsMock.mockReset()
     getInheritableModelsMock.mockResolvedValue({ data: [] })
-    aggregateRelsMock.mockReset()
-    aggregateRelsMock.mockResolvedValue({ data: { success: true, count: 0 } })
+    getEntryModelCandidatesMock.mockReset()
+    getEntryModelCandidatesMock.mockResolvedValue({ data: [] })
+    addEntryModelRelsMock.mockReset()
+    addEntryModelRelsMock.mockResolvedValue({ data: { success: true, count: 0 } })
+    updateEntryRelWeightMock.mockReset()
+    updateEntryRelWeightMock.mockResolvedValue({ data: { success: true } })
+    updateEntryRelEffortMock.mockReset()
+    updateEntryRelEffortMock.mockResolvedValue({ data: { success: true } })
     batchAddRelsMock.mockReset()
     batchAddRelsMock.mockResolvedValue({ data: { success: true, count: 0 } })
     addRuleRelMock.mockReset()
@@ -420,7 +533,7 @@ describe('入口模型关联页 - 添加栏（类型下拉 + 过滤选择）', (
     await addBtn.trigger('click')
     await flushPromises()
     expect(batchAddRelsMock).toHaveBeenCalledWith(1, [101])
-    expect(aggregateRelsMock).not.toHaveBeenCalled()
+    expect(addEntryModelRelsMock).not.toHaveBeenCalled()
   })
 
   it('普通/正则/混合过滤：正则段按表达式求值，混合需同时命中', async () => {
@@ -461,21 +574,21 @@ describe('入口模型关联页 - 添加栏（类型下拉 + 过滤选择）', (
     expect(document.body.textContent).toContain('正则表达式无效')
   })
 
-  it('切到入口模型类型：按需加载候选，添加走 aggregateRels 快照聚合', async () => {
-    getInheritableModelsMock.mockResolvedValue({ data: [{ id: 7, modelName: 'glm-all' }] })
-    aggregateRelsMock.mockResolvedValue({ data: { success: true, count: 3 } })
+  it('切到入口模型类型：按需加载候选，添加走引用式接口而不是聚合快照', async () => {
+    getEntryModelCandidatesMock.mockResolvedValue({ data: [{ id: 7, modelName: 'glm-all' }] })
+    addEntryModelRelsMock.mockResolvedValue({ data: { success: true, count: 1 } })
     const wrapper = await mountRels([makeRel({ id: 40, sortOrder: 0 })], [])
 
     await wrapper.find('select.rel-type-select').setValue('m')
     await flushPromises()
     // 切换类型后按需加载入口模型候选，且清空了上一类型的勾选
-    expect(getInheritableModelsMock).toHaveBeenCalledWith(1)
+    expect(getEntryModelCandidatesMock).toHaveBeenCalledWith(1)
 
     await pickCandidate(wrapper, 'glm', 'glm-all')
     const addBtn = wrapper.findAll('button').find(b => b.text().includes('添加关联'))!
     await addBtn.trigger('click')
     await flushPromises()
-    expect(aggregateRelsMock).toHaveBeenCalledWith(1, [7])
+    expect(addEntryModelRelsMock).toHaveBeenCalledWith(1, [7])
     expect(batchAddRelsMock).not.toHaveBeenCalled()
     // 添加成功后重载关联列表
     expect(getRelsMock.mock.calls.length).toBeGreaterThanOrEqual(2)

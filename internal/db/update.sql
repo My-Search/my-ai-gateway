@@ -977,3 +977,32 @@ ALTER TABLE channels ADD COLUMN models_url TEXT;
 -- ========================================
 
 ALTER TABLE model_groups ADD COLUMN channel_ids TEXT DEFAULT '';
+-- ========================================
+-- VERSION:v1.59.0
+-- 入口模型支持直接关联其它入口模型：新增 model_entry_rels（引用式，不复制快照）。
+-- 一条关联只保存源入口模型 ID，路由时实时展开源模型当前生效的关联（沿继承链
+-- 解析），因此源模型之后修改关联会自动跟随。与直连关联、小组关联共用同一
+-- sort_order 序号空间，按顺序参与候选队列；weight / reasoning_effort 的语义与
+-- 「入口模型 -> 小组」关联一致（weight 是整段嵌套候选在入口哈希环上的份额，
+-- reasoning_effort 只回填到自身未配置思考强度的候选上）。
+-- 环路（含继承链）由应用层在新增/切换继承源时检测并拒绝；删除被引用模型时
+-- 引用行级联删除（应用层显式清理 + 外键 ON DELETE CASCADE 兜底）。
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS model_entry_rels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model_id INTEGER NOT NULL,
+    source_model_id INTEGER NOT NULL,
+    weight INTEGER DEFAULT 1,
+    reasoning_effort TEXT,
+    enabled INTEGER DEFAULT 1,
+    sort_order INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (model_id) REFERENCES models(id) ON DELETE CASCADE,
+    FOREIGN KEY (source_model_id) REFERENCES models(id) ON DELETE CASCADE,
+    UNIQUE(model_id, source_model_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_entry_rels_model_id ON model_entry_rels(model_id);
+CREATE INDEX IF NOT EXISTS idx_model_entry_rels_source_model_id ON model_entry_rels(source_model_id);
+

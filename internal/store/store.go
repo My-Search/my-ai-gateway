@@ -565,6 +565,22 @@ func RowToModelGroupRel(r Row) models.ModelGroupRel {
 	}
 }
 
+func RowToModelEntryRel(r Row) models.ModelEntryRel {
+	return models.ModelEntryRel{
+		ID:                  r.I64("id", 0),
+		ModelID:             r.I64Ptr("model_id"),
+		SourceModelID:       r.I64Ptr("source_model_id"),
+		SortOrder:           r.IntPtr("sort_order"),
+		Weight:              r.IntPtr("weight"),
+		ReasoningEffort:     r.StrPtr("reasoning_effort"),
+		Enabled:             r.IntPtr("enabled"),
+		CreatedAt:           r.TimePtr("created_at"),
+		SourceModelName:     r.StrPtr("source_model_name"),
+		SourceModelStrategy: r.StrPtr("source_model_strategy"),
+		SourceModelEnabled:  r.IntPtr("source_model_enabled"),
+	}
+}
+
 func RowToCircuitConfig(r Row) models.CircuitBreakerConfig {
 	return models.CircuitBreakerConfig{
 		ID:                   r.I64("id", 0),

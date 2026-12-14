@@ -345,7 +345,7 @@ export default {
 
   /* ========== Model Rels ========== */
   'model.rels.title': 'Model Links - {name}',
-  'model.rels.subtitle': 'Channel models and groups this entry model can use, ordered by which upstream a request tries first.',
+  'model.rels.subtitle': 'Channel models, model groups and entry-model references this entry model can use, ordered by which upstream a request tries first.',
   'model.rels.addRel': 'Add Link',
   'model.rels.saveOrder': 'Save Order',
   'model.rels.sort': 'Sort',
@@ -911,13 +911,20 @@ export default {
   'model.rels.selectGroup': 'Pick groups to relate…',
   'model.rels.groupWeightHint': 'Group weight (1-1000): the whole group joins the entry model\'s sticky hash ring as one entry, so a larger weight takes more sessions. Member weights apply independently inside the group. Ignored by the failover strategy.',
 
+  /* ========== Rels: entry-model reference rows ========== */
+  'model.rels.typeEntryModel': 'Entry model',
+  'model.rels.entryModelEmptyHint': 'Entry model has no available links; requests will skip this reference',
+  'model.rels.selectEntryModel': 'Pick entry models to relate…',
+  'model.rels.entryWeightHint': 'Entry-model reference weight (1-1000): the whole nested candidate set joins the entry model\'s sticky hash ring as one entry, so a larger weight takes more sessions. Weights inside the source model apply independently. Ignored by the failover strategy.',
+  'model.rels.entryEffortHint': 'The entry-model reference\'s reasoning effort is a default: it applies to nested candidates that have no effort of their own; a candidate\'s own effort takes precedence. Leave empty for none.',
+  'model.rels.entryRelAdded': 'Added {count} entry-model links',
+  'model.rels.manageEntryRels': 'Manage entry model links',
+
   /* ========== Rels: add bar (type dropdown + filter select) ========== */
   'model.rels.addType': 'Relation type',
   'model.rels.addTypeChannel': 'Channel model',
   'model.rels.addTypeGroup': 'Model group',
   'model.rels.addTypeModel': 'Entry model',
-  'model.rels.selectEntryModel': 'Pick entry models to aggregate…',
-  'model.rels.aggregateDone': 'Aggregated {count} relations from selected entry models',
 
   /* ========== Rels: rule rows ========== */
   'model.rels.rulePattern': 'Match rule',

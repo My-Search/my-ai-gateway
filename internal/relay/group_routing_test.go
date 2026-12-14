@@ -48,6 +48,11 @@ func newGroupTestStore(t *testing.T) DataStore {
 			group_id INTEGER NOT NULL, sort_order INTEGER DEFAULT 0,
 			reasoning_effort TEXT, weight INTEGER DEFAULT 1,
 			enabled INTEGER DEFAULT 1, created_at TEXT)`,
+		`CREATE TABLE model_entry_rels (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, model_id INTEGER NOT NULL,
+			source_model_id INTEGER NOT NULL, sort_order INTEGER DEFAULT 0,
+			reasoning_effort TEXT, weight INTEGER DEFAULT 1,
+			enabled INTEGER DEFAULT 1, created_at TEXT)`,
 	} {
 		if _, err := st.Exec(context.Background(), stmt); err != nil {
 			t.Fatalf("group schema: %v", err)
