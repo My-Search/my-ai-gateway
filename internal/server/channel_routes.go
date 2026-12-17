@@ -617,7 +617,7 @@ func getChannelModelUsageStats(ctx context.Context, st *store.Store, chName stri
 	// month on the same data, 4ms total. The merge only paid off while the period
 	// scans needed a table lookup per row; the v1.47.0 covering index removed
 	// that, so the merge is now a 2.5x regression and was reverted.
-	allRows, _ := st.Query(ctx,
+	allRows, _ := st.QueryHeavy(ctx,
 		`SELECT channel_model_name,
 		         COUNT(*) request_count,
 		         COALESCE(SUM(prompt_tokens),0) pt,
@@ -738,7 +738,7 @@ func getChannelModelUsageStats(ctx context.Context, st *store.Store, chName stri
 func getPeriodStats(ctx context.Context, st *store.Store, chName string, todayStart, weekStart, monthStart time.Time) map[string]perModelPeriods {
 	result := make(map[string]perModelPeriods)
 	for label, since := range map[string]time.Time{"today": todayStart, "week": weekStart, "month": monthStart} {
-		rows, _ := st.Query(ctx,
+		rows, _ := st.QueryHeavy(ctx,
 			`SELECT channel_model_name,
 			         COUNT(*) rc,
 			         COALESCE(SUM(prompt_tokens),0) pt,

@@ -288,7 +288,7 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 				prevTotals := dashWindowTotals(qctx, d, dr.prevSince, dr.prevUntil)
 
 				// Top-10 rankings for the same window (channel / entry model / channel model).
-				chRows, _ := d.Store.QueryReadOnly(qctx,
+				chRows, _ := d.Store.QueryReadOnlyHeavy(qctx,
 					`SELECT channel_name AS name,
 					        COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
 					        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
@@ -299,7 +299,7 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 					    AND channel_name IS NOT NULL AND channel_name != ''
 					  GROUP BY channel_name ORDER BY requests DESC LIMIT 10`,
 					jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
-				mdlRows, _ := d.Store.QueryReadOnly(qctx,
+				mdlRows, _ := d.Store.QueryReadOnlyHeavy(qctx,
 					`SELECT model_name AS name,
 					        COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
 					        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
@@ -310,7 +310,7 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 					    AND model_name IS NOT NULL AND model_name != ''
 					  GROUP BY model_name ORDER BY requests DESC LIMIT 10`,
 					jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
-				cmRows, _ := d.Store.QueryReadOnly(qctx,
+				cmRows, _ := d.Store.QueryReadOnlyHeavy(qctx,
 					`SELECT channel_name, channel_model_name AS name,
 					        COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
 					        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
@@ -327,7 +327,7 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 				// still ranks under a "已删除密钥 #id" placeholder instead of vanishing
 				// from a window it served. The range scan stays inside the subquery so
 				// INDEXED BY keeps pinning idx_request_logs_created_at_phase_trace.
-				keyRows, _ := d.Store.QueryReadOnly(qctx,
+				keyRows, _ := d.Store.QueryReadOnlyHeavy(qctx,
 					`SELECT COALESCE(NULLIF(k.key_name, ''), '已删除密钥 #' || r.gateway_api_key_id) AS name,
 					        COUNT(DISTINCT CASE WHEN r.phase='start' THEN r.trace_id END) AS requests,
 					        COUNT(DISTINCT CASE WHEN r.phase='success' THEN r.trace_id END) AS success,
@@ -408,7 +408,7 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 			buckets = []string{dashBucketLabel(dr.since)}
 		}
 
-		rows, _ := d.Store.QueryReadOnly(ctx,
+		rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
 			`SELECT `+bucketExpr+` AS bucket, phase, model_name, channel_name, channel_model_name,
 			        COUNT(DISTINCT trace_id) AS cnt
 			   FROM request_logs INDEXED BY idx_request_logs_created_at_phase_trace
@@ -641,7 +641,7 @@ func dashWindowTotals(ctx context.Context, d Deps, since, until time.Time) map[s
 		"avgOutputSpeed":  0.0,
 		"totalTokens":     int64(0),
 	}
-	row, err := d.Store.QueryOneReadOnly(ctx,
+	row, err := d.Store.QueryOneReadOnlyHeavy(ctx,
 		`SELECT COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
 		        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
 		        AVG(CASE WHEN first_byte_ms>0 THEN first_byte_ms END) AS avg_ttfb,
@@ -764,7 +764,7 @@ func dashSparklines(ctx context.Context, d Deps, dr dashRange) map[string][]floa
 	// Bucket index is derived from the offset from `since` in whole epoch
 	// seconds, so no timezone conversions or floating-point day arithmetic are
 	// needed and the scan uses the created_at index range.
-	rows, _ := d.Store.QueryReadOnly(ctx, `
+	rows, _ := d.Store.QueryReadOnlyHeavy(ctx, `
 			SELECT CAST((CAST(STRFTIME('%s', created_at) AS INTEGER) - ?) / ? AS INTEGER) AS bucket,
 			        COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
 			        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,

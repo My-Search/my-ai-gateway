@@ -28,15 +28,32 @@ import (
 // ErrNotFound is returned by single-row lookups that find nothing.
 var ErrNotFound = errors.New("not found")
 
+// heavyQueryConcurrency caps how many heavy request_logs aggregations may run
+// at the same time across the whole process.
+//
+// The dashboard, the usage chart and the log-list trace count all scan the same
+// multi-million-row table with COUNT(DISTINCT) / GROUP BY, and each one builds
+// a temp B-tree. They share the 4-connection read pool, so a few browser tabs
+// polling at once used to run 4-6 of these scans in parallel: measured peak RSS
+// was 1129MB with 6 concurrent aggregations, against 17MB for a single one.
+// Serialising them to two at a time keeps the peak flat while leaving two read
+// connections free for the light queries (detail fetch, channel list).
+const heavyQueryConcurrency = 2
+
 // Store wraps the database handle. ReadDB is an optional read-only connection
 // pool; dashboard and other read-heavy queries should use QueryReadOnly to
 // reduce lock contention with write transactions on the main pool.
 type Store struct {
 	DB     *sql.DB
 	ReadDB *sql.DB
+
+	// heavySem bounds concurrent heavy aggregations; see heavyQueryConcurrency.
+	heavySem chan struct{}
 }
 
-func New(db *sql.DB, readDB *sql.DB) *Store { return &Store{DB: db, ReadDB: readDB} }
+func New(db *sql.DB, readDB *sql.DB) *Store {
+	return &Store{DB: db, ReadDB: readDB, heavySem: make(chan struct{}, heavyQueryConcurrency)}
+}
 
 // ---------------------------------------------------------------------------
 // Generic helpers
@@ -221,6 +238,59 @@ func (s *Store) QueryReadOnly(ctx context.Context, query string, args ...any) ([
 		db = s.ReadDB
 	}
 	return s.queryOn(db, ctx, query, args...)
+}
+
+// acquireHeavy blocks until a heavy-aggregation slot is free or ctx is done.
+// The returned release must be called exactly once.
+func (s *Store) acquireHeavy(ctx context.Context) (func(), error) {
+	if s.heavySem == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.heavySem <- struct{}{}:
+		return func() { <-s.heavySem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// QueryReadOnlyHeavy is QueryReadOnly for full-window aggregations over
+// request_logs (COUNT(DISTINCT) / GROUP BY). It waits for one of the
+// heavyQueryConcurrency slots first, so concurrent dashboard polls, usage-chart
+// refreshes and trace counts cannot pile up and multiply the temp B-tree
+// footprint. Light queries keep using QueryReadOnly and are never blocked.
+func (s *Store) QueryReadOnlyHeavy(ctx context.Context, query string, args ...any) ([]Row, error) {
+	release, err := s.acquireHeavy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return s.QueryReadOnly(ctx, query, args...)
+}
+
+// QueryOneReadOnlyHeavy is the single-row variant of QueryReadOnlyHeavy.
+func (s *Store) QueryOneReadOnlyHeavy(ctx context.Context, query string, args ...any) (Row, error) {
+	rows, err := s.QueryReadOnlyHeavy(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, ErrNotFound
+	}
+	return rows[0], nil
+}
+
+// QueryHeavy is Query gated by the same heavy-aggregation semaphore. It exists
+// for the full-table request_logs aggregations that run on the write pool
+// (entry-model stats), which would otherwise bypass the cap enforced on the
+// read pool.
+func (s *Store) QueryHeavy(ctx context.Context, query string, args ...any) ([]Row, error) {
+	release, err := s.acquireHeavy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return s.Query(ctx, query, args...)
 }
 
 // StreamReadOnly runs a SELECT on the read-only pool and hands each row to fn,

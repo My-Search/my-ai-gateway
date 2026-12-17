@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -303,5 +304,95 @@ func TestProtocolRoundTrip(t *testing.T) {
 	}
 	if got := row.I64("c", 0); got != 0 {
 		t.Errorf("non-start rows carrying protocol = %d, want 0", got)
+	}
+}
+
+// TestWriteStartSkipsPendingWhenSaveLevelNone pins the short-circuit: with
+// request_data_save_level=none the raw data is never persisted, so WriteStart
+// must not keep headers/body in memory waiting for a terminal write.
+func TestWriteStartSkipsPendingWhenSaveLevelNone(t *testing.T) {
+	st := newWriterStore(t)
+	w := NewLogWriter(st, nil, fakeConfigReader{level: "none"})
+	ctx := context.Background()
+
+	w.WriteStart(ctx, "trace-none", "m", 1, "H", "B", "", "")
+	w.mu.Lock()
+	n := len(w.pending)
+	w.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("pending entries = %d, want 0 when save level is none", n)
+	}
+
+	// 终态写入仍然正常落库（只是没有原始数据）。
+	w.WriteSuccess(ctx, "trace-none", "k", "m", "cm", "c", 1, "请求成功", 10, nil, 0, 1, 1, 2, "")
+	if body, ok := savedBody(t, st, "trace-none"); ok {
+		t.Errorf("request_body saved = %q, want NULL", body)
+	}
+}
+
+// TestPendingExpiresAbandonedEntries pins the TTL guard: a request that panics
+// never reaches a terminal write, so its pending entry must be swept by a later
+// WriteStart instead of living forever.
+func TestPendingExpiresAbandonedEntries(t *testing.T) {
+	st := newWriterStore(t)
+	w := NewLogWriter(st, nil, fakeConfigReader{level: "info"})
+	ctx := context.Background()
+
+	w.mu.Lock()
+	w.pending["abandoned"] = &PendingRequestData{
+		Headers:   "H",
+		Body:      "B",
+		createdAt: time.Now().Add(-pendingTTL - time.Second),
+	}
+	w.mu.Unlock()
+
+	w.WriteStart(ctx, "fresh", "m", 1, "H", "B", "", "")
+
+	w.mu.Lock()
+	_, stale := w.pending["abandoned"]
+	_, fresh := w.pending["fresh"]
+	w.mu.Unlock()
+	if stale {
+		t.Error("expired pending entry was not swept")
+	}
+	if !fresh {
+		t.Error("fresh pending entry was dropped")
+	}
+}
+
+// TestPendingCapEvictsOldest pins the size guard: the map must not grow without
+// bound when many requests are abandoned.
+func TestPendingCapEvictsOldest(t *testing.T) {
+	st := newWriterStore(t)
+	w := NewLogWriter(st, nil, fakeConfigReader{level: "info"})
+	ctx := context.Background()
+
+	base := time.Now()
+	w.mu.Lock()
+	for i := 0; i < pendingMaxEntries; i++ {
+		id := fmt.Sprintf("old-%d", i)
+		w.pending[id] = &PendingRequestData{
+			Headers:   "H",
+			Body:      "B",
+			createdAt: base.Add(time.Duration(i) * time.Millisecond),
+		}
+	}
+	w.mu.Unlock()
+
+	w.WriteStart(ctx, "newest", "m", 1, "H", "B", "", "")
+
+	w.mu.Lock()
+	n := len(w.pending)
+	_, oldest := w.pending["old-0"]
+	_, newest := w.pending["newest"]
+	w.mu.Unlock()
+	if n != pendingMaxEntries {
+		t.Errorf("pending entries = %d, want %d", n, pendingMaxEntries)
+	}
+	if oldest {
+		t.Error("oldest entry should have been evicted at the cap")
+	}
+	if !newest {
+		t.Error("newest entry missing")
 	}
 }

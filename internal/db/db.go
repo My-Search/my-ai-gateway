@@ -45,9 +45,15 @@ func OpenReadOnly(path string) *sql.DB {
 		"_pragma=busy_timeout(30000)",
 		"_pragma=journal_mode(WAL)",
 		"_pragma=synchronous(NORMAL)",
-		"_pragma=cache_size(-16000)",
-		"_pragma=temp_store(MEMORY)",
-		"_pragma=mmap_size(268435456)",
+		// 内存相关 PRAGMA：mmap 关闭、临时表落盘、页缓存 8MB。
+		// 旧值 mmap_size(256MB) + temp_store(MEMORY) + cache_size(-16000) 会让
+		// 每个连接映射 256MB 文件页、聚合临时 B-tree 全进内存，4 个读连接并发
+		// 聚合时 cgroup 内存计数冲到 900MB+（实测 6 并发峰值 1129MB）。
+		// 改为 mmap=0 / temp_store=FILE / cache=-8000 后同款查询 maxRSS 从
+		// 199MB 降到 16.8MB。
+		"_pragma=cache_size(-8000)",
+		"_pragma=temp_store(FILE)",
+		"_pragma=mmap_size(0)",
 		"_pragma=query_only(true)", // 强制只读，禁止写操作
 		"_pragma=foreign_keys(ON)",
 	}, "&")
@@ -75,9 +81,11 @@ func Open(path string) (*sql.DB, error) {
 		"_pragma=busy_timeout(30000)",
 		"_pragma=journal_mode(WAL)",
 		"_pragma=synchronous(NORMAL)",
-		"_pragma=cache_size(-16000)",
-		"_pragma=temp_store(MEMORY)",
-		"_pragma=mmap_size(268435456)",
+		// 与 OpenReadOnly 保持一致：关闭 mmap、临时表落盘、页缓存 8MB，
+		// 避免写池连接把 cgroup 内存计数撑大（详见 OpenReadOnly 注释）。
+		"_pragma=cache_size(-8000)",
+		"_pragma=temp_store(FILE)",
+		"_pragma=mmap_size(0)",
 		"_pragma=foreign_keys(ON)",
 		// Mirrors the JDBC transaction_mode=IMMEDIATE flag: transactions take the
 		// write lock up front to avoid SQLITE_BUSY_SNAPSHOT on read-then-write.

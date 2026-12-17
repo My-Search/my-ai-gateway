@@ -16,10 +16,46 @@ import (
 	"github.com/my-search/my-ai-gateway/internal/store"
 )
 
+// maxRequestBodyBytes caps how much of a client request body the gateway will
+// buffer in memory.
+//
+// Every inbound route reads the whole body before parsing it, and the relay
+// keeps the raw text around for logging. Without a cap, io.ReadAll doubles its
+// buffer as it grows, so a body near nginx's 512m global limit (the mag site
+// allows 50M) could transiently cost ~100MB per in-flight request. 32MB is far
+// above any real chat/completions payload (base64 vision images included) and
+// keeps the worst case bounded.
+const maxRequestBodyBytes = 32 << 20
+
+// readRequestBody reads the request body up to maxRequestBodyBytes.
+//
+// tooLarge reports that the body exceeded the cap; the caller must then answer
+// 413 in its own protocol envelope, because these routes speak four different
+// error formats (OpenAI, Anthropic, SSE frame, admin JSON). A read error is
+// tolerated the way the previous io.ReadAll call tolerated it: whatever arrived
+// is returned and the parser decides.
+func readRequestBody(c *gin.Context) (body []byte, tooLarge bool) {
+	body, _ = io.ReadAll(io.LimitReader(c.Request.Body, maxRequestBodyBytes+1))
+	if len(body) > maxRequestBodyBytes {
+		return nil, true
+	}
+	return body, false
+}
+
+// requestBodyTooLargeMessage is the human-readable 413 message shared by every
+// route, so the limit is stated once.
+const requestBodyTooLargeMessage = "请求体过大：上限 32MB"
+
 func registerChatRoutes(g *gin.RouterGroup, d Deps) {
 	// POST /admin/api/chat/stream
 	g.POST("/chat/stream", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
+		rawBody, tooLarge := readRequestBody(c)
+		if tooLarge {
+			c.Header("Content-Type", "text/event-stream;charset=UTF-8")
+			c.Writer.Write(relay.FormatSSE("error", relay.BuildErrorJSON("openai", requestBodyTooLargeMessage)))
+			c.Writer.Flush()
+			return
+		}
 
 		var body struct {
 			Model       string          `json:"model"`
@@ -74,7 +110,13 @@ func registerChatRoutes(g *gin.RouterGroup, d Deps) {
 
 	// POST /admin/api/chat (non-stream)
 	g.POST("/chat", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
+		rawBody, tooLarge := readRequestBody(c)
+		if tooLarge {
+			httpx.OK(c, map[string]any{
+				"error": map[string]any{"message": requestBodyTooLargeMessage, "type": "invalid_request_error", "code": 413},
+			})
+			return
+		}
 
 		var body struct {
 			Model       string          `json:"model"`
@@ -115,7 +157,12 @@ func registerChatRoutes(g *gin.RouterGroup, d Deps) {
 func registerV1Routes(g *gin.RouterGroup, d Deps) {
 	// POST /v1/chat/completions
 	g.POST("/chat/completions", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
+		rawBody, tooLarge := readRequestBody(c)
+		if tooLarge {
+			c.JSON(http.StatusRequestEntityTooLarge, relay.ErrorMapOpenAI(
+				requestBodyTooLargeMessage, "invalid_request_error", http.StatusRequestEntityTooLarge))
+			return
+		}
 		authHeader := c.GetHeader("Authorization")
 
 		if authHeader == "" {
@@ -154,7 +201,12 @@ func registerV1Routes(g *gin.RouterGroup, d Deps) {
 
 	// POST /v1/responses (OpenAI Responses API)
 	g.POST("/responses", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
+		rawBody, tooLarge := readRequestBody(c)
+		if tooLarge {
+			c.JSON(http.StatusRequestEntityTooLarge, relay.ErrorMapOpenAI(
+				requestBodyTooLargeMessage, "invalid_request_error", http.StatusRequestEntityTooLarge))
+			return
+		}
 		authHeader := c.GetHeader("Authorization")
 
 		if authHeader == "" {
@@ -216,7 +268,12 @@ func registerV1Routes(g *gin.RouterGroup, d Deps) {
 	// candidate) to the upstream {base_url}/embeddings endpoint, reusing the
 	// candidate routing / retry / circuit-breaking / logging pipeline.
 	g.POST("/embeddings", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
+		rawBody, tooLarge := readRequestBody(c)
+		if tooLarge {
+			c.JSON(http.StatusRequestEntityTooLarge, relay.ErrorMapOpenAI(
+				requestBodyTooLargeMessage, "invalid_request_error", http.StatusRequestEntityTooLarge))
+			return
+		}
 		authHeader := c.GetHeader("Authorization")
 
 		if authHeader == "" {
@@ -241,7 +298,16 @@ func registerV1Routes(g *gin.RouterGroup, d Deps) {
 
 	// POST /v1/messages (Anthropic)
 	g.POST("/messages", func(c *gin.Context) {
-		rawBody, _ := io.ReadAll(c.Request.Body)
+		rawBody, tooLarge := readRequestBody(c)
+		if tooLarge {
+			httpx.JSON(c, http.StatusRequestEntityTooLarge, httpx.NewOrderedMap().
+				Set("type", "error").
+				Set("error", map[string]any{
+					"type":    "invalid_request_error",
+					"message": requestBodyTooLargeMessage,
+				}))
+			return
+		}
 
 		// Anthropic auth: x-api-key preferred, Authorization supported (OAuth/Claude Code)
 		authHeader := c.GetHeader("x-api-key")
@@ -342,7 +408,13 @@ func registerShareRoutes(g *gin.RouterGroup, d Deps) {
 			c.Writer.Flush()
 			return
 		}
-		rawBody, _ := io.ReadAll(c.Request.Body)
+		rawBody, tooLarge := readRequestBody(c)
+		if tooLarge {
+			c.Header("Content-Type", "text/event-stream;charset=UTF-8")
+			c.Writer.Write(relay.FormatSSE("error", relay.BuildErrorJSON("openai", requestBodyTooLargeMessage)))
+			c.Writer.Flush()
+			return
+		}
 		authHeader := "Bearer " + row.Str("key_value")
 		internalReq, err := relay.ParseRequest(string(rawBody), relay.ProtoOpenAI)
 		if err != nil {
@@ -376,7 +448,12 @@ func registerShareRoutes(g *gin.RouterGroup, d Deps) {
 			})
 			return
 		}
-		rawBody, _ := io.ReadAll(c.Request.Body)
+		rawBody, tooLarge := readRequestBody(c)
+		if tooLarge {
+			c.JSON(http.StatusRequestEntityTooLarge, relay.ErrorMapOpenAI(
+				requestBodyTooLargeMessage, "invalid_request_error", http.StatusRequestEntityTooLarge))
+			return
+		}
 		authHeader := "Bearer " + row.Str("key_value")
 		internalReq, err := relay.ParseRequest(string(rawBody), relay.ProtoOpenAI)
 		if err != nil {

@@ -17,6 +17,13 @@ services:
       GOMEMLIMIT: 480MiB
     ports:
       - "${FRONTEND_PORT:-3990}:1399"
+    # 内存兜底：GOMEMLIMIT 只是 Go 的软上限（到点更激进 GC），管不到
+    # 非 Go 内存与容器整体；容器此前无任何限制（Mem=0），历史峰值曾到
+    # 938MB。640m 相对当前实际占用（约 60MB）留足余量，同时能在异常
+    # 增长时把影响限制在本容器内，而不是拖垮整机。
+    # 未设 memswap_limit，沿用 docker 默认（= 2×mem_limit），超限时先
+    # 落到 swap 再 OOM，避免瞬时被杀。
+    mem_limit: 640m
     volumes:
       - ./data:/app/data
     healthcheck:

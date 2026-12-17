@@ -76,7 +76,7 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 		// 上海零点（16:00Z），截成日期会把边界日前一天 00:00Z~16:00Z（上海昨日时段）
 		// 计入今天。详见 getAPIKeyPeriodStats 的边界口径注释。
 		reqCount := make(map[string]int64)
-		reqRows, _ := d.Store.Query(ctx,
+		reqRows, _ := d.Store.QueryHeavy(ctx,
 			`SELECT model_name, COUNT(DISTINCT trace_id) as cnt
 			 FROM request_logs WHERE phase='start' AND created_at>=? AND model_name IS NOT NULL AND model_name!=''
 			 GROUP BY model_name`,
@@ -87,7 +87,7 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 
 		// 2) success: distinct start traces that also have a success row in window
 		succCount := make(map[string]int64)
-		succRows, _ := d.Store.Query(ctx,
+		succRows, _ := d.Store.QueryHeavy(ctx,
 			`SELECT s.model_name, COUNT(DISTINCT s.trace_id) as cnt
 			 FROM (SELECT DISTINCT trace_id, model_name FROM request_logs
 			         WHERE phase='start' AND created_at>=? AND model_name IS NOT NULL AND model_name!='') s
@@ -105,7 +105,7 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			avgSpd *float64
 		}
 		agg := make(map[string]modelAgg)
-		aggRows, _ := d.Store.Query(ctx,
+		aggRows, _ := d.Store.QueryHeavy(ctx,
 			`SELECT model_name,
 			        AVG(CASE WHEN first_byte_ms>0 THEN first_byte_ms END) as avg_rt,
 			        AVG(CASE WHEN phase='success' AND completion_tokens>0 AND response_time_ms>0
@@ -162,7 +162,7 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			for _, mn := range modelNames {
 				trends[mn] = make([]int64, 144)
 			}
-			trendRaw, _ := d.Store.Query(ctx,
+			trendRaw, _ := d.Store.QueryHeavy(ctx,
 				`SELECT model_name,
 				         printf('%02d:%02d',
 				           CAST(STRFTIME('%H', DATETIME(created_at, '+8 hours')) AS INTEGER),
@@ -1679,7 +1679,7 @@ func computeMemberPerfStats(ctx context.Context, st *store.Store, members []grou
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
 	since := jtime.FormatApp(time.Now().UTC().Add(-24 * time.Hour))
 	queryArgs := append(append([]any{}, args...), since)
-	rows, _ := st.Query(ctx,
+	rows, _ := st.QueryHeavy(ctx,
 		`SELECT channel_name, channel_model_name, first_byte_ms, completion_tokens, response_time_ms
 		   FROM request_logs
 		  WHERE channel_name IN (`+placeholders+`)
@@ -1777,7 +1777,7 @@ type relPerfStat struct {
 // 每个键最多取最近 30 条 TTFT 样本（按时间倒序扫描），速度样本单独计数。
 func loadRelPerfStats(ctx context.Context, st *store.Store) map[string]relPerfStat {
 	since := jtime.FormatApp(time.Now().UTC().Add(-24 * time.Hour))
-	logRows, _ := st.Query(ctx,
+	logRows, _ := st.QueryHeavy(ctx,
 		`SELECT channel_name, channel_model_name, first_byte_ms, completion_tokens, response_time_ms
 		  FROM request_logs
 		 WHERE phase IN ('success','fail')

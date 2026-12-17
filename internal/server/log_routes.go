@@ -288,7 +288,7 @@ func (d Deps) computeTraceCount(ctx context.Context, w string, args []any, useRa
 	if useRangeIndex {
 		from = "request_logs r INDEXED BY idx_request_logs_created_at_phase_trace"
 	}
-	row, err := d.Store.QueryOneReadOnly(ctx,
+	row, err := d.Store.QueryOneReadOnlyHeavy(ctx,
 		`SELECT COUNT(DISTINCT r.trace_id) as total FROM `+from+` WHERE 1=1`+w, args...)
 	if err != nil {
 		return 0, err
@@ -399,7 +399,7 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 			}
 			traceArgs := make([]any, len(args))
 			copy(traceArgs, args)
-			traceRows, err := d.Store.QueryReadOnly(ctx,
+			traceRows, err := d.Store.QueryReadOnlyHeavy(ctx,
 				`SELECT trace_id FROM (SELECT trace_id, MAX(created_at) FROM request_logs r WHERE 1=1`+w+` GROUP BY trace_id ORDER BY MAX(created_at) DESC LIMIT ? OFFSET ?)`,
 				append(traceArgs, limit, offset)...)
 			if err != nil {
@@ -702,7 +702,7 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 				// name (NULL names are dropped by the collector), failed traces fold into
 				// "请求失败" with zero tokens. The per-trace token value is MAX, not SUM.
 				args := append([]any{sinceArg, untilArg, sinceInstant, untilInstant}, filterArgs...)
-				rows, err = d.Store.QueryReadOnly(qctx,
+				rows, err = d.Store.QueryReadOnlyHeavy(qctx,
 					`SELECT date, model_name, COUNT(1) AS request_count,
 					        COALESCE(SUM(total_tokens), 0) AS total_tokens
 					   FROM (
@@ -733,7 +733,7 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 				// Rows are not filtered by phase: models whose requests all failed still
 				// contribute a (0 token, 0 request) row, exactly like Java.
 				args := append([]any{sinceArg, untilArg, sinceInstant, untilInstant}, filterArgs...)
-				rows, err = d.Store.QueryReadOnly(qctx,
+				rows, err = d.Store.QueryReadOnlyHeavy(qctx,
 					`SELECT `+shanghaiDay+` AS date, model_name,
 					        COALESCE(SUM(CASE WHEN phase = 'success' THEN COALESCE(total_tokens, 0) ELSE 0 END), 0) AS total_tokens,
 					        COUNT(DISTINCT CASE WHEN phase = 'success' THEN trace_id END) AS request_count

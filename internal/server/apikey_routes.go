@@ -239,7 +239,7 @@ func getAPIKeyUsageStats(ctx context.Context, st *store.Store, keyID int64) apiK
 	// one scan evaluate 16 aggregates over every success row of the key, while
 	// three targeted scans touch only the rows inside each window. Measured on a
 	// 2.4M-row table the merge is a 2.5x regression, so it is not used.
-	allRows, err := st.Query(ctx,
+	allRows, err := st.QueryHeavy(ctx,
 		`SELECT channel_model_name,
 		         COUNT(*) request_count,
 		         COALESCE(SUM(prompt_tokens),0) pt,
@@ -361,7 +361,7 @@ func getAPIKeyUsageStats(ctx context.Context, st *store.Store, keyID int64) apiK
 func getAPIKeyPeriodStats(ctx context.Context, st *store.Store, keyID int64, todayStart, weekStart, monthStart time.Time) map[string]perModelPeriods {
 	result := make(map[string]perModelPeriods)
 	for label, since := range map[string]time.Time{"today": todayStart, "week": weekStart, "month": monthStart} {
-		rows, _ := st.Query(ctx,
+		rows, _ := st.QueryHeavy(ctx,
 			`SELECT channel_model_name,
 			         COUNT(*) rc,
 			         COALESCE(SUM(prompt_tokens),0) pt,

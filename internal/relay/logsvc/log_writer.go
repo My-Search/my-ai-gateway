@@ -17,7 +17,23 @@ type PendingRequestData struct {
 	Headers  string
 	Body     string
 	HasRetry bool
+	// createdAt is when the entry was stashed; used to expire entries whose
+	// terminal write never ran (see pendingTTL).
+	createdAt time.Time
 }
+
+// pendingTTL bounds how long raw request data may sit in the pending map.
+//
+// The entry is normally removed by the terminal write (success / fail /
+// interrupted). A request that panics never reaches one of those — gin.Recovery
+// writes the 500 response but does not call WriteFail — so without a TTL its
+// headers and body (up to the 50MB body limit) would stay in memory for the
+// life of the process.
+const pendingTTL = 10 * time.Minute
+
+// pendingMaxEntries caps the map so a burst of abandoned requests cannot grow
+// it without bound. When the cap is reached the oldest entry is evicted.
+const pendingMaxEntries = 512
 
 // requestDataSaveLevel mirrors AdminConfigService KEY_REQUEST_DATA_SAVE_LEVEL.
 type requestDataSaveLevel int
@@ -68,9 +84,11 @@ func NewLogWriter(st *store.Store, sse *LogSseService, cfg ConfigReader) *LogWri
 // protocol is the inbound-protocol slug (relay.ClientProtocol*), recorded on
 // this trace's start row so the UI can label which API the client used; "" → NULL.
 func (w *LogWriter) WriteStart(ctx context.Context, traceID, modelName string, gwKeyID int64, headers, body, reasoningEffort, protocol string) {
-	w.mu.Lock()
-	w.pending[traceID] = &PendingRequestData{Headers: headers, Body: body}
-	w.mu.Unlock()
+	// 按保存级别短路：level=none 时原始请求数据永远不会落库，没必要把
+	// headers/body（最大 50MB）留在内存里等终态写入。
+	if w.saveLevel(ctx) != saveLevelNone {
+		w.stashPending(traceID, headers, body)
+	}
 
 	var gwID *int64
 	if gwKeyID > 0 {
@@ -327,6 +345,43 @@ func (w *LogWriter) markRetryIfNeeded(traceID, phase string) {
 	w.mu.Unlock()
 }
 
+// saveLevel reads the configured request_data_save_level, defaulting to "info"
+// when no config reader is wired (tests) or the key is absent.
+func (w *LogWriter) saveLevel(ctx context.Context) requestDataSaveLevel {
+	if w.configSvc == nil {
+		return saveLevelInfo
+	}
+	return parseSaveLevel(w.configSvc.GetValue(ctx, "request_data_save_level", "info"))
+}
+
+// stashPending stores raw request data for later persistence, sweeping entries
+// whose terminal write never arrived (see pendingTTL) and evicting the oldest
+// entry when the map is at pendingMaxEntries.
+func (w *LogWriter) stashPending(traceID, headers, body string) {
+	now := time.Now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for id, d := range w.pending {
+		if now.Sub(d.createdAt) > pendingTTL {
+			delete(w.pending, id)
+		}
+	}
+	if len(w.pending) >= pendingMaxEntries {
+		var oldestID string
+		var oldest time.Time
+		for id, d := range w.pending {
+			if oldestID == "" || d.createdAt.Before(oldest) {
+				oldestID, oldest = id, d.createdAt
+			}
+		}
+		if oldestID != "" {
+			delete(w.pending, oldestID)
+		}
+	}
+	w.pending[traceID] = &PendingRequestData{Headers: headers, Body: body, createdAt: now}
+}
+
 // flushPendingRequestData persists raw request headers/body to the start record
 // based on the configured save level, mirroring Java's saveRequestDataIfNeeded.
 func (w *LogWriter) flushPendingRequestData(ctx context.Context, traceID, finalPhase string) {
@@ -343,10 +398,7 @@ func (w *LogWriter) flushPendingRequestData(ctx context.Context, traceID, finalP
 	delete(w.pending, traceID)
 	w.mu.Unlock()
 
-	level := saveLevelInfo
-	if w.configSvc != nil {
-		level = parseSaveLevel(w.configSvc.GetValue(ctx, "request_data_save_level", "info"))
-	}
+	level := w.saveLevel(ctx)
 
 	// An interrupted request never succeeded either, so the "warn" save level
 	// keeps its raw data for diagnosis just like a final failure.
