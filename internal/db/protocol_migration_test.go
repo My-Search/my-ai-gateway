@@ -39,12 +39,12 @@ func TestMigrateRequestLogProtocol(t *testing.T) {
 
 	// 历史行（该列不存在时的写入形态）与带协议的行都要能共存。
 	if _, err := conn.Exec(
-		`INSERT INTO request_logs (trace_id, phase, message, protocol)
-		 VALUES ('t-chat', 'start', '请求开始', 'openai-chat')`); err != nil {
+		`INSERT INTO request_logs (trace_id, phase, message, protocol, created_at)
+		 VALUES ('t-chat', 'start', '请求开始', 'openai-chat', 1760000000000)`); err != nil {
 		t.Fatalf("insert protocol row: %v", err)
 	}
 	if _, err := conn.Exec(
-		"INSERT INTO request_logs (trace_id, phase, message) VALUES ('t-plain', 'start', '请求开始')"); err != nil {
+		"INSERT INTO request_logs (trace_id, phase, message, created_at) VALUES ('t-plain', 'start', '请求开始', 1760000000000)"); err != nil {
 		t.Fatalf("insert plain row: %v", err)
 	}
 

@@ -2,14 +2,13 @@ package logsvc
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
-
+	"github.com/my-search/my-ai-gateway/internal/db"
 	"github.com/my-search/my-ai-gateway/internal/models"
 	"github.com/my-search/my-ai-gateway/internal/store"
 )
@@ -24,52 +23,28 @@ func (f fakeConfigReader) GetValue(_ context.Context, key, def string) string {
 	return def
 }
 
-// newWriterStore opens an in-memory SQLite database carrying the request_logs
-// columns the writer touches. One connection is kept so the schema and rows stay
-// visible.
+// newWriterStore opens a migrated test database (v2 log schema: request_logs +
+// request_log_payloads + request_traces + statistics cubes).
 func newWriterStore(t *testing.T) *store.Store {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file::memory:?_pragma=busy_timeout(30000)")
+	conn, err := db.Open(filepath.Join(t.TempDir(), "writer.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { db.Close() })
-	if _, err := db.Exec(`CREATE TABLE request_logs (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		trace_id TEXT NOT NULL,
-		api_key_name TEXT DEFAULT '',
-		model_name TEXT DEFAULT '',
-		channel_model_name TEXT DEFAULT '',
-		channel_name TEXT DEFAULT '',
-		phase TEXT NOT NULL,
-		status TEXT DEFAULT 'pending',
-		message TEXT DEFAULT '',
-		response_time_ms INTEGER DEFAULT 0,
-		first_byte_ms INTEGER,
-		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-		retry_index INTEGER DEFAULT 0,
-		prompt_tokens INTEGER DEFAULT 0,
-		completion_tokens INTEGER DEFAULT 0,
-		total_tokens INTEGER DEFAULT 0,
-		request_headers TEXT,
-		request_body TEXT,
-		gateway_api_key_id INTEGER,
-		reasoning_effort TEXT DEFAULT '',
-		route_source TEXT,
-		protocol TEXT)`); err != nil {
+	if err := db.Migrate(conn); err != nil {
 		t.Fatal(err)
 	}
-	return store.New(db, nil)
+	t.Cleanup(func() { conn.Close() })
+	return store.New(conn, nil)
 }
 
-// savedBody reports the request_body written to the trace's start row.
+// savedBody reports the request_body persisted to request_log_payloads.
 func savedBody(t *testing.T, st *store.Store, traceID string) (string, bool) {
 	t.Helper()
 	row, err := st.QueryOne(context.Background(),
-		"SELECT request_body FROM request_logs WHERE trace_id = ? AND phase = 'start'", traceID)
+		"SELECT request_body FROM request_log_payloads WHERE trace_id = ?", traceID)
 	if err != nil || row == nil {
-		t.Fatalf("start row for %s not found: %v", traceID, err)
+		return "", false
 	}
 	v := row.StrPtr("request_body")
 	if v == nil {
@@ -198,7 +173,7 @@ func TestConcurrentTracesDoNotRace(t *testing.T) {
 	wg.Wait()
 
 	row, err := st.QueryOne(ctx,
-		"SELECT COUNT(*) c FROM request_logs WHERE phase='start' AND request_body IS NOT NULL")
+		"SELECT COUNT(*) c FROM request_log_payloads WHERE request_body IS NOT NULL")
 	if err != nil || row == nil {
 		t.Fatalf("count query failed: %v", err)
 	}
@@ -281,7 +256,7 @@ func TestProtocolRoundTrip(t *testing.T) {
 		{"t-plain", "", true},
 	} {
 		row, err := st.QueryOne(ctx,
-			"SELECT protocol FROM request_logs WHERE trace_id = ? AND phase = 'start'", tc.trace)
+			"SELECT protocol FROM request_logs WHERE trace_id = ? AND phase = 'start' AND channel_name = ''", tc.trace)
 		if err != nil || row == nil {
 			t.Fatalf("%s start row missing: %v", tc.trace, err)
 		}

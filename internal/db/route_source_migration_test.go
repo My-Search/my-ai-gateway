@@ -38,12 +38,12 @@ func TestMigrateRequestLogRouteSource(t *testing.T) {
 
 	// 历史行（该列不存在时的写入形态）与带标记的行都要能共存。
 	if _, err := conn.Exec(
-		`INSERT INTO request_logs (trace_id, phase, message, route_source)
-		 VALUES ('t-sticky', 'start', '路由到 c/k/m', 'sticky')`); err != nil {
+		`INSERT INTO request_logs (trace_id, phase, message, route_source, created_at)
+		 VALUES ('t-sticky', 'start', '路由到 c/k/m', 'sticky', 1760000000000)`); err != nil {
 		t.Fatalf("insert sticky row: %v", err)
 	}
 	if _, err := conn.Exec(
-		"INSERT INTO request_logs (trace_id, phase, message) VALUES ('t-plain', 'start', '路由到 c/k/m')"); err != nil {
+		"INSERT INTO request_logs (trace_id, phase, message, created_at) VALUES ('t-plain', 'start', '路由到 c/k/m', 1760000000000)"); err != nil {
 		t.Fatalf("insert plain row: %v", err)
 	}
 

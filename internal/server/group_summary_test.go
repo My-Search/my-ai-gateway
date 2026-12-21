@@ -8,7 +8,6 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/my-search/my-ai-gateway/internal/jtime"
 	"github.com/my-search/my-ai-gateway/internal/store"
 )
 
@@ -52,7 +51,7 @@ func newGroupSummaryStore(t *testing.T) *store.Store {
 			model_name TEXT DEFAULT '', channel_model_name TEXT DEFAULT '',
 			channel_name TEXT DEFAULT '', phase TEXT NOT NULL,
 			response_time_ms INTEGER DEFAULT 0, first_byte_ms INTEGER,
-			completion_tokens INTEGER DEFAULT 0, created_at TEXT)`,
+			completion_tokens INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0)`,
 		`CREATE TABLE circuit_breaker_states (
 			id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER,
 			channel_model_id INTEGER, channel_api_key_id INTEGER,
@@ -241,7 +240,7 @@ func TestGroupMemberSummaryPerfStats(t *testing.T) {
 		}
 	}
 
-	recent := jtime.FormatApp(time.Now().UTC().Add(-time.Hour))
+	recent := time.Now().UTC().Add(-time.Hour).UnixMilli()
 	log := func(channelName, modelName string, firstByteMs int64, completion, responseMs int) {
 		t.Helper()
 		if _, err := st.Insert(ctx,
@@ -258,7 +257,7 @@ func TestGroupMemberSummaryPerfStats(t *testing.T) {
 	if _, err := st.Insert(ctx,
 		`INSERT INTO request_logs (trace_id, channel_name, channel_model_name, phase, first_byte_ms, completion_tokens, response_time_ms, created_at)
 		 VALUES ('t', 'ch-perf-1', 'perf-m1', 'success', 99999, 1, 1, ?)`,
-		jtime.FormatApp(time.Now().UTC().Add(-48*time.Hour))); err != nil {
+		time.Now().UTC().Add(-48*time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	log("ch-other", "other-m", 7777, 100, 1000)

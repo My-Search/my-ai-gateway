@@ -230,23 +230,16 @@ func getAPIKeyUsageStats(ctx context.Context, st *store.Store, keyID int64) apiK
 	weekStart := jtime.ShanghaiWeekStart(now)
 	monthStart := jtime.ShanghaiMonthStart(now)
 
-	const where = `phase='success' AND gateway_api_key_id = ? AND channel_model_name IS NOT NULL AND channel_model_name != ''`
-
-	// All-time stats per model. Pure covering-index scan.
-	//
-	// The today/week/month windows stay separate statements (see the matching
-	// comment in getChannelModelUsageStats): folding them in as SUM(CASE …) makes
-	// one scan evaluate 16 aggregates over every success row of the key, while
-	// three targeted scans touch only the rows inside each window. Measured on a
-	// 2.4M-row table the merge is a 2.5x regression, so it is not used.
-	allRows, err := st.QueryHeavy(ctx,
+	// v2：累计 / 今日 / 本周 / 本月全部读请求级统计立方体 log_stats_daily
+	// （失败 trace 的 channel_model_name 恒为空串，因此非空即成功落点）。
+	allRows, err := st.QueryReadOnlyHeavy(ctx,
 		`SELECT channel_model_name,
-		         COUNT(*) request_count,
+		         COALESCE(SUM(success),0) request_count,
 		         COALESCE(SUM(prompt_tokens),0) pt,
 		         COALESCE(SUM(completion_tokens),0) ct,
 		         COALESCE(SUM(total_tokens),0) tt
-		  FROM request_logs
-		 WHERE `+where+`
+		  FROM log_stats_daily
+		 WHERE gateway_api_key_id = ? AND channel_model_name != ''
 		 GROUP BY channel_model_name ORDER BY request_count DESC`, keyID)
 	if err != nil {
 		slog.Warn("查询密钥按模型用量失败", "keyId", keyID, "error", err)
@@ -361,16 +354,15 @@ func getAPIKeyUsageStats(ctx context.Context, st *store.Store, keyID int64) apiK
 func getAPIKeyPeriodStats(ctx context.Context, st *store.Store, keyID int64, todayStart, weekStart, monthStart time.Time) map[string]perModelPeriods {
 	result := make(map[string]perModelPeriods)
 	for label, since := range map[string]time.Time{"today": todayStart, "week": weekStart, "month": monthStart} {
-		rows, _ := st.QueryHeavy(ctx,
+		rows, _ := st.QueryReadOnlyHeavy(ctx,
 			`SELECT channel_model_name,
-			         COUNT(*) rc,
+			         COALESCE(SUM(success),0) rc,
 			         COALESCE(SUM(prompt_tokens),0) pt,
 			         COALESCE(SUM(completion_tokens),0) ct,
 			         COALESCE(SUM(total_tokens),0) tt
-			  FROM request_logs
-			 WHERE phase='success' AND gateway_api_key_id = ? AND channel_model_name IS NOT NULL
-			   AND created_at >= ?
-			 GROUP BY channel_model_name`, keyID, jtime.FormatDefault(since))
+			  FROM log_stats_daily
+			 WHERE gateway_api_key_id = ? AND channel_model_name != '' AND day >= ?
+			 GROUP BY channel_model_name`, keyID, since.In(jtime.Shanghai).Format("2006-01-02"))
 		for _, r := range rows {
 			name := r.Str("channel_model_name")
 			p := result[name]

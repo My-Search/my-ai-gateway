@@ -70,59 +70,21 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			AvgOutputSpeed  float64 `json:"avgOutputSpeed"`
 		}
 
-		// 1) requests: distinct start traces per model
-		// 边界口径：jtime.FormatDefault(since) 是 T 分隔的 UTC 瞬时下界（上海窗口
-		// 起点转 UTC），对当前写入路径的 T 格式行精确。不能改成 DATE-ONLY：窗口锚定
-		// 上海零点（16:00Z），截成日期会把边界日前一天 00:00Z~16:00Z（上海昨日时段）
-		// 计入今天。详见 getAPIKeyPeriodStats 的边界口径注释。
-		reqCount := make(map[string]int64)
-		reqRows, _ := d.Store.QueryHeavy(ctx,
-			`SELECT model_name, COUNT(DISTINCT trace_id) as cnt
-			 FROM request_logs WHERE phase='start' AND created_at>=? AND model_name IS NOT NULL AND model_name!=''
-			 GROUP BY model_name`,
-			jtime.FormatDefault(since))
-		for _, r := range reqRows {
-			reqCount[r.Str("model_name")] = r.I64("cnt", 0)
-		}
-
-		// 2) success: distinct start traces that also have a success row in window
-		succCount := make(map[string]int64)
-		succRows, _ := d.Store.QueryHeavy(ctx,
-			`SELECT s.model_name, COUNT(DISTINCT s.trace_id) as cnt
-			 FROM (SELECT DISTINCT trace_id, model_name FROM request_logs
-			         WHERE phase='start' AND created_at>=? AND model_name IS NOT NULL AND model_name!='') s
-			 JOIN (SELECT DISTINCT trace_id FROM request_logs WHERE phase='success' AND created_at>=?) su
-			   ON s.trace_id = su.trace_id
-			 GROUP BY s.model_name`,
-			jtime.FormatDefault(since), jtime.FormatDefault(since))
-		for _, r := range succRows {
-			succCount[r.Str("model_name")] = r.I64("cnt", 0)
-		}
-
-		// 3) avg response time + avg output speed per model in a single scan
-		type modelAgg struct {
-			avgRt  *float64
-			avgSpd *float64
-		}
-		agg := make(map[string]modelAgg)
-		aggRows, _ := d.Store.QueryHeavy(ctx,
-			`SELECT model_name,
-			        AVG(CASE WHEN first_byte_ms>0 THEN first_byte_ms END) as avg_rt,
-			        AVG(CASE WHEN phase='success' AND completion_tokens>0 AND response_time_ms>0
-			                 THEN completion_tokens*1000.0/response_time_ms END) as avg_spd
-			 FROM request_logs WHERE created_at>=? AND model_name IS NOT NULL AND model_name!=''
-			 GROUP BY model_name`,
-			jtime.FormatDefault(since))
-		for _, r := range aggRows {
-			agg[r.Str("model_name")] = modelAgg{avgRt: r.F64Ptr("avg_rt"), avgSpd: r.F64Ptr("avg_spd")}
-		}
+		// v2：一次请求级立方体聚合代替原来 3 条明细全表扫描
+		// （requests / success 关联子查询 / 平均耗时），sourceWindow 起点为 since。
+		nowUTC := time.Now().UTC()
+		cubeMap, _ := traceStatsRange(ctx, d, since, nowUTC, statsFilter{}, []string{"model_name"})
 
 		stats := make([]modelStat, 0, len(modelNames))
 		for _, mn := range modelNames {
-			reqs := reqCount[mn]
-			succ := succCount[mn]
+			v := cubeMap[mn+"\x1f"]
+			reqs := int64(v[mRequests])
+			succ := int64(v[mSuccess])
 			sr := 0.0
 			if reqs > 0 {
+				if succ > reqs {
+					succ = reqs
+				}
 				// Java clamps with Math.min(100.0, ...) as a defensive measure.
 				rate := float64(succ) / float64(reqs) * 100
 				if rate > 100 {
@@ -131,14 +93,12 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 				sr = float64(int64(rate*10+0.5)) / 10.0
 			}
 			artVal := int64(0)
+			if v[mTTFbCount] > 0 {
+				artVal = int64(math.Round(v[mTTFbSum] / v[mTTFbCount]))
+			}
 			spd := 0.0
-			if a, ok := agg[mn]; ok {
-				if v := a.avgRt; v != nil {
-					artVal = int64(*v + 0.5)
-				}
-				if v := a.avgSpd; v != nil {
-					spd = float64(int64(*v*10+0.5)) / 10.0
-				}
+			if v[mSpeedCount] > 0 {
+				spd = float64(int64(v[mSpeedSum]/v[mSpeedCount]*10+0.5)) / 10.0
 			}
 			stats = append(stats, modelStat{
 				ModelName:       mn,
@@ -149,7 +109,7 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			})
 		}
 
-		// Trends (144 buckets) — opt-in only
+		// Trends (144 buckets) — opt-in only。读窄表 request_traces 按 10 分钟桶聚合。
 		buckets := make([]string, 0)
 		trends := make(map[string][]int64)
 		if withTrends {
@@ -162,15 +122,15 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			for _, mn := range modelNames {
 				trends[mn] = make([]int64, 144)
 			}
-			trendRaw, _ := d.Store.QueryHeavy(ctx,
+			trendRaw, _ := d.Store.QueryReadOnlyHeavy(ctx,
 				`SELECT model_name,
 				         printf('%02d:%02d',
-				           CAST(STRFTIME('%H', DATETIME(created_at, '+8 hours')) AS INTEGER),
-				           (CAST(STRFTIME('%M', DATETIME(created_at, '+8 hours')) AS INTEGER) / 10) * 10) bucket,
-				         COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) as cnt
-				  FROM request_logs WHERE created_at>=? AND model_name IS NOT NULL AND model_name!=''
+				           CAST(STRFTIME('%H', started_at / 1000, 'unixepoch', '+8 hours') AS INTEGER),
+				           (CAST(STRFTIME('%M', started_at / 1000, 'unixepoch', '+8 hours') AS INTEGER) / 10) * 10) bucket,
+				         COUNT(*) as cnt
+				  FROM request_traces WHERE started_at >= ? AND model_name != ''
 				  GROUP BY model_name, bucket`,
-				jtime.FormatDefault(since))
+				since.UnixMilli())
 			bucketIdx := make(map[string]int)
 			for i, b := range buckets {
 				bucketIdx[b] = i
@@ -1677,8 +1637,8 @@ func computeMemberPerfStats(ctx context.Context, st *store.Store, members []grou
 		return nil, nil, nil
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
-	since := jtime.FormatApp(time.Now().UTC().Add(-24 * time.Hour))
-	queryArgs := append(append([]any{}, args...), since)
+	sinceMs := time.Now().UTC().Add(-24 * time.Hour).UnixMilli()
+	queryArgs := append(append([]any{}, args...), sinceMs)
 	rows, _ := st.QueryHeavy(ctx,
 		`SELECT channel_name, channel_model_name, first_byte_ms, completion_tokens, response_time_ms
 		   FROM request_logs
@@ -1776,7 +1736,7 @@ type relPerfStat struct {
 // 关联行与小组成员行都从这里取数——两处展示的是同一个渠道模型的同一份统计。
 // 每个键最多取最近 30 条 TTFT 样本（按时间倒序扫描），速度样本单独计数。
 func loadRelPerfStats(ctx context.Context, st *store.Store) map[string]relPerfStat {
-	since := jtime.FormatApp(time.Now().UTC().Add(-24 * time.Hour))
+	sinceMs := time.Now().UTC().Add(-24 * time.Hour).UnixMilli()
 	logRows, _ := st.QueryHeavy(ctx,
 		`SELECT channel_name, channel_model_name, first_byte_ms, completion_tokens, response_time_ms
 		  FROM request_logs
@@ -1785,7 +1745,7 @@ func loadRelPerfStats(ctx context.Context, st *store.Store) map[string]relPerfSt
 		   AND channel_name != '' AND channel_model_name != ''
 		   AND first_byte_ms IS NOT NULL AND first_byte_ms > 0
 		   AND created_at >= ?
-		 ORDER BY created_at DESC`, since)
+		 ORDER BY created_at DESC`, sinceMs)
 
 	type statsAccum struct {
 		fbmSum   int64

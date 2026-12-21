@@ -4,12 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -287,62 +287,14 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 				totals := dashWindowTotals(qctx, d, dr.since, dr.until)
 				prevTotals := dashWindowTotals(qctx, d, dr.prevSince, dr.prevUntil)
 
-				// Top-10 rankings for the same window (channel / entry model / channel model).
-				chRows, _ := d.Store.QueryReadOnlyHeavy(qctx,
-					`SELECT channel_name AS name,
-					        COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
-					        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
-					        AVG(CASE WHEN first_byte_ms>0 THEN first_byte_ms END) AS avg_time,
-					        COALESCE(SUM(CASE WHEN phase='success' THEN COALESCE(total_tokens,0) ELSE 0 END),0) AS total_tokens
-					   FROM request_logs INDEXED BY idx_request_logs_created_at_phase_trace
-					  WHERE created_at >= ? AND created_at < ? AND phase IN ('start','success')
-					    AND channel_name IS NOT NULL AND channel_name != ''
-					  GROUP BY channel_name ORDER BY requests DESC LIMIT 10`,
-					jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
-				mdlRows, _ := d.Store.QueryReadOnlyHeavy(qctx,
-					`SELECT model_name AS name,
-					        COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
-					        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
-					        AVG(CASE WHEN first_byte_ms>0 THEN first_byte_ms END) AS avg_time,
-					        COALESCE(SUM(CASE WHEN phase='success' THEN COALESCE(total_tokens,0) ELSE 0 END),0) AS total_tokens
-					   FROM request_logs INDEXED BY idx_request_logs_created_at_phase_trace
-					  WHERE created_at >= ? AND created_at < ? AND phase IN ('start','success')
-					    AND model_name IS NOT NULL AND model_name != ''
-					  GROUP BY model_name ORDER BY requests DESC LIMIT 10`,
-					jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
-				cmRows, _ := d.Store.QueryReadOnlyHeavy(qctx,
-					`SELECT channel_name, channel_model_name AS name,
-					        COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
-					        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
-					        AVG(CASE WHEN first_byte_ms>0 THEN first_byte_ms END) AS avg_time,
-					        COALESCE(SUM(CASE WHEN phase='success' THEN COALESCE(total_tokens,0) ELSE 0 END),0) AS total_tokens
-					   FROM request_logs INDEXED BY idx_request_logs_created_at_phase_trace
-					  WHERE created_at >= ? AND created_at < ? AND phase IN ('start','success')
-					    AND channel_model_name IS NOT NULL AND channel_model_name != ''
-					  GROUP BY channel_name, channel_model_name ORDER BY requests DESC LIMIT 10`,
-					jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
-				// Top-10 gateway API key ranking. request_logs only carries
-				// gateway_api_key_id (api_key_name holds the *channel* key name), so the
-				// display name is joined from api_keys; a key deleted after its traffic
-				// still ranks under a "已删除密钥 #id" placeholder instead of vanishing
-				// from a window it served. The range scan stays inside the subquery so
-				// INDEXED BY keeps pinning idx_request_logs_created_at_phase_trace.
-				keyRows, _ := d.Store.QueryReadOnlyHeavy(qctx,
-					`SELECT COALESCE(NULLIF(k.key_name, ''), '已删除密钥 #' || r.gateway_api_key_id) AS name,
-					        COUNT(DISTINCT CASE WHEN r.phase='start' THEN r.trace_id END) AS requests,
-					        COUNT(DISTINCT CASE WHEN r.phase='success' THEN r.trace_id END) AS success,
-					        AVG(CASE WHEN r.first_byte_ms>0 THEN r.first_byte_ms END) AS avg_time,
-					        COALESCE(SUM(CASE WHEN r.phase='success' THEN COALESCE(r.total_tokens,0) ELSE 0 END),0) AS total_tokens
-					   FROM (SELECT trace_id, phase, first_byte_ms, total_tokens, gateway_api_key_id
-					           FROM request_logs INDEXED BY idx_request_logs_created_at_phase_trace
-					          WHERE created_at >= ? AND created_at < ? AND phase IN ('start','success')
-					            AND gateway_api_key_id IS NOT NULL) r
-					   LEFT JOIN api_keys k ON k.id = r.gateway_api_key_id
-					  GROUP BY r.gateway_api_key_id ORDER BY requests DESC LIMIT 10`,
-					jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
+				// Top-10 rankings for the same window — 全部来自统计立方体
+				// （渠道/渠道模型走尝试级立方体，入口模型/网关密钥走请求级立方体）。
+				chRows := dashChannelRank(qctx, d, dr, false)
+				mdlRows := dashModelRank(qctx, d, dr)
+				cmRows := dashChannelRank(qctx, d, dr, true)
+				keyRows := dashKeyRank(qctx, d, dr)
 
-				// 渠道排行要带渠道 id，前端才能按 id 取站点 favicon（request_logs
-				// 只存渠道名）。渠道数量有限，一次全量取名称→id 映射。
+				// 渠道排行要带渠道 id，前端才能按 id 取站点 favicon（日志只存渠道名）。
 				chIDRows, _ := d.Store.QueryReadOnly(qctx, `SELECT id, name FROM channels`)
 				chIDByName := make(map[string]int64, len(chIDRows))
 				for _, r := range chIDRows {
@@ -364,10 +316,8 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 	// GET /admin/api/dashboard/today-trend
 	//
 	// Follows the selected window. Buckets sit on a grid anchored at the window
-	// start: windows up to 24h are split every 10 minutes, longer windows by
-	// day (a multi-day window starting mid-day keeps its offsets). Failures are
-	// derived as requests - success (start-anchored), never by summing
-	// phase='start' rows as if they were failures.
+	// start: windows up to 24h are split every 10 minutes, longer windows by day.
+	// ≤24h 直接扫 request_traces / request_logs（一天量级）；>24h 读整点立方体。
 	g.GET("/dashboard/today-trend", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		mode := strings.ToLower(strings.TrimSpace(c.DefaultQuery("mode", "all")))
@@ -376,19 +326,12 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 		}
 		dr := parseDashRange(c)
 
-		// Buckets are laid out on a grid anchored at since (not at Shanghai
-		// midnight): a custom window may start at any second, and anchoring by
-		// wall clock would merge, say, day-1 10:00 with day-2 10:00 into one
-		// 10-minute label. Integer epoch seconds keep bucket edges exact.
 		bucketUnit := "10m"
 		bucketSecs := int64(600)
 		if dr.until.Sub(dr.since) > 24*time.Hour {
 			bucketUnit = "1d"
 			bucketSecs = 24 * 60 * 60
 		}
-		bucketExpr := fmt.Sprintf(
-			`CAST((CAST(STRFTIME('%%s', created_at) AS INTEGER) - %d) / %d AS INTEGER)`,
-			dr.since.Unix(), bucketSecs)
 
 		// Pre-fill the bucket labels: HH:MM within the first 24h, calendar dates
 		// beyond that (with the clock time appended when since is not midnight).
@@ -407,94 +350,173 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 		if len(buckets) == 0 {
 			buckets = []string{dashBucketLabel(dr.since)}
 		}
-
-		rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
-			`SELECT `+bucketExpr+` AS bucket, phase, model_name, channel_name, channel_model_name,
-			        COUNT(DISTINCT trace_id) AS cnt
-			   FROM request_logs INDEXED BY idx_request_logs_created_at_phase_trace
-			  WHERE created_at >= ? AND created_at < ? AND phase IN ('start','success')
-			  GROUP BY bucket, phase, model_name, channel_name, channel_model_name
-			  ORDER BY bucket`,
-			jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
-
-		// Rows carry the integer bucket index; anything outside the grid is
-		// dropped (it can only come from rounded edges of the scan window).
-		bucketOf := func(r store.Row) (int, bool) {
-			i := int(r.I64("bucket", -1))
-			return i, i >= 0 && i < len(buckets)
+		clampBucket := func(i int) (int, bool) {
+			if i < 0 {
+				i = 0
+			}
+			if i >= len(buckets) {
+				return 0, false
+			}
+			return i, true
 		}
 
-		if mode == "all" {
-			starts := make([]int64, len(buckets))
-			success := make([]int64, len(buckets))
-			for _, r := range rows {
-				idx, ok := bucketOf(r)
-				if !ok {
-					continue
+		sinceMs := dr.since.UnixMilli()
+		untilMs := dr.until.UnixMilli()
+		bucketMs := bucketSecs * 1000
+		useHourly := bucketUnit == "1d"
+
+		if mode == "channel" {
+			series := make(map[string][]int64)
+			addSeries := func(idx int, key string, cnt int64) {
+				if key == "" || cnt == 0 {
+					return
 				}
-				switch r.Str("phase") {
-				case "start":
-					starts[idx] += r.I64("cnt", 0)
-				case "success":
-					success[idx] += r.I64("cnt", 0)
+				if series[key] == nil {
+					series[key] = make([]int64, len(buckets))
 				}
+				series[key][idx] += cnt
 			}
-			fail := make([]int64, len(buckets))
-			for i := range fail {
-				f := starts[i] - success[i]
-				if f < 0 {
-					f = 0
+			if !useHourly {
+				rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
+					`SELECT CAST((created_at - ?) / ? AS INTEGER) AS bucket,
+					        channel_name, channel_model_name, COUNT(DISTINCT trace_id) AS cnt
+					   FROM request_logs INDEXED BY idx_logs_perf
+					  WHERE phase = 'start' AND created_at >= ? AND created_at < ?
+					    AND channel_model_name != ''
+					  GROUP BY bucket, channel_name, channel_model_name`,
+					sinceMs, bucketMs, sinceMs, untilMs)
+				for _, r := range rows {
+					idx, ok := clampBucket(int(r.I64("bucket", -1)))
+					if !ok {
+						continue
+					}
+					cn := r.Str("channel_name")
+					mn := r.Str("channel_model_name")
+					key := mn
+					if cn != "" {
+						key = cn + "/" + mn
+					}
+					addSeries(idx, key, r.I64("cnt", 0))
 				}
-				fail[i] = f
+			} else {
+				h0 := floorHour(dr.since.Unix())
+				h1 := ceilHour(dr.until.Unix())
+				rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
+					`SELECT CAST((hour_bucket * 1000 - ?) / ? AS INTEGER) AS bucket,
+					        channel_name, channel_model_name, COALESCE(SUM(attempts), 0) AS cnt
+					   FROM channel_stats_hourly
+					  WHERE hour_bucket >= ? AND hour_bucket < ?
+					  GROUP BY bucket, channel_name, channel_model_name`,
+					sinceMs, bucketMs, h0, h1)
+				for _, r := range rows {
+					idx, ok := clampBucket(int(r.I64("bucket", -1)))
+					if !ok {
+						continue
+					}
+					cn := r.Str("channel_name")
+					mn := r.Str("channel_model_name")
+					key := mn
+					if cn != "" {
+						key = cn + "/" + mn
+					}
+					addSeries(idx, key, r.I64("cnt", 0))
+				}
 			}
 			httpx.OK(c, httpx.NewOrderedMap().
 				Set("range", dr.meta()).
 				Set("buckets", buckets).
 				Set("bucketUnit", bucketUnit).
-				Set("mode", "all").
-				Set("series", map[string]any{"success": success, "fail": fail}))
+				Set("mode", mode).
+				Set("series", series))
 			return
 		}
 
-		// entry / channel modes: start-anchored request counts per model.
+		starts := make([]int64, len(buckets))
+		success := make([]int64, len(buckets))
 		series := make(map[string][]int64)
-		for _, r := range rows {
-			if r.Str("phase") != "start" {
-				continue
-			}
-			idx, ok := bucketOf(r)
-			if !ok {
-				continue
-			}
-			var key string
-			if mode == "entry" {
-				key = r.Str("model_name")
-			} else {
-				cn := r.Str("channel_name")
-				mn := r.Str("channel_model_name")
-				if mn == "" {
+		if !useHourly {
+			rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
+				`SELECT CAST((started_at - ?) / ? AS INTEGER) AS bucket, model_name,
+				        COUNT(*) AS cnt,
+				        COALESCE(SUM(CASE WHEN phase = 'success' THEN 1 ELSE 0 END), 0) AS succ
+				   FROM request_traces
+				  WHERE started_at >= ? AND started_at < ?
+				  GROUP BY bucket, model_name`,
+				sinceMs, bucketMs, sinceMs, untilMs)
+			for _, r := range rows {
+				idx, ok := clampBucket(int(r.I64("bucket", -1)))
+				if !ok {
 					continue
 				}
-				if cn != "" {
-					key = cn + "/" + mn
-				} else {
-					key = mn
+				cnt := r.I64("cnt", 0)
+				succ := r.I64("succ", 0)
+				starts[idx] += cnt
+				success[idx] += succ
+				if mode == "entry" {
+					key := r.Str("model_name")
+					if key != "" {
+						if series[key] == nil {
+							series[key] = make([]int64, len(buckets))
+						}
+						series[key][idx] += cnt
+					}
 				}
 			}
-			if key == "" {
-				continue
+		} else {
+			h0 := floorHour(dr.since.Unix())
+			h1 := ceilHour(dr.until.Unix())
+			rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
+				`SELECT CAST((hour_bucket * 1000 - ?) / ? AS INTEGER) AS bucket, model_name,
+				        COALESCE(SUM(requests), 0) AS cnt, COALESCE(SUM(success), 0) AS succ
+				   FROM log_stats_hourly
+				  WHERE hour_bucket >= ? AND hour_bucket < ?
+				  GROUP BY bucket, model_name`,
+				sinceMs, bucketMs, h0, h1)
+			for _, r := range rows {
+				idx, ok := clampBucket(int(r.I64("bucket", -1)))
+				if !ok {
+					continue
+				}
+				cnt := r.I64("cnt", 0)
+				succ := r.I64("succ", 0)
+				starts[idx] += cnt
+				success[idx] += succ
+				if mode == "entry" {
+					key := r.Str("model_name")
+					if key != "" {
+						if series[key] == nil {
+							series[key] = make([]int64, len(buckets))
+						}
+						series[key][idx] += cnt
+					}
+				}
 			}
-			if series[key] == nil {
-				series[key] = make([]int64, len(buckets))
+		}
+
+		if mode == "entry" {
+			httpx.OK(c, httpx.NewOrderedMap().
+				Set("range", dr.meta()).
+				Set("buckets", buckets).
+				Set("bucketUnit", bucketUnit).
+				Set("mode", mode).
+				Set("series", series))
+			return
+		}
+
+		fail := make([]int64, len(buckets))
+		for i := range fail {
+			f := starts[i] - success[i]
+			if f < 0 {
+				f = 0
 			}
-			series[key][idx] += r.I64("cnt", 0)
+			fail[i] = f
 		}
 		httpx.OK(c, httpx.NewOrderedMap().
 			Set("range", dr.meta()).
 			Set("buckets", buckets).
 			Set("bucketUnit", bucketUnit).
-			Set("mode", mode).
-			Set("series", series))
+			Set("mode", "all").
+			Set("series", map[string]any{"success": success, "fail": fail}))
 	})
 }
 
@@ -629,7 +651,8 @@ func dashBucketLabel(start time.Time) string {
 }
 
 // dashWindowTotals aggregates the headline metrics for one [since, until)
-// window. success is start-anchored (mirroring the Java collector), so
+// window from the request-level statistics cube (with partial-hour edge
+// correction against request_traces). success is start-anchored, so
 // fail = requests - success and successRate cannot exceed 100%.
 func dashWindowTotals(ctx context.Context, d Deps, since, until time.Time) map[string]any {
 	out := map[string]any{
@@ -641,38 +664,239 @@ func dashWindowTotals(ctx context.Context, d Deps, since, until time.Time) map[s
 		"avgOutputSpeed":  0.0,
 		"totalTokens":     int64(0),
 	}
-	row, err := d.Store.QueryOneReadOnlyHeavy(ctx,
-		`SELECT COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
-		        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
-		        AVG(CASE WHEN first_byte_ms>0 THEN first_byte_ms END) AS avg_ttfb,
-		        AVG(CASE WHEN phase='success' AND completion_tokens>0 AND response_time_ms>0
-		                 THEN completion_tokens*1000.0/response_time_ms END) AS avg_speed,
-		        COALESCE(SUM(CASE WHEN phase='success' THEN COALESCE(total_tokens,0) ELSE 0 END),0) AS total_tokens
-		   FROM request_logs INDEXED BY idx_request_logs_created_at_phase_trace
-		  WHERE created_at >= ? AND created_at < ? AND phase IN ('start','success')`,
-		jtime.FormatDefault(since), jtime.FormatDefault(until))
-	if err != nil || row == nil {
+	m, err := traceStatsRange(ctx, d, since, until, statsFilter{}, nil)
+	if err != nil {
 		return out
 	}
-	reqs := row.I64("requests", 0)
-	succ := row.I64("success", 0)
-	if succ > reqs {
-		succ = reqs
+	t := totalsOf(sumTraceMetrics(m))
+	out["requests"] = t.Requests
+	out["success"] = t.Success
+	out["fail"] = t.Fail
+	if t.Requests > 0 {
+		out["successRate"] = math.Round(float64(t.Success)/float64(t.Requests)*1000) / 10
 	}
-	out["requests"] = reqs
-	out["success"] = succ
-	out["fail"] = reqs - succ
-	if reqs > 0 {
-		out["successRate"] = math.Round(float64(succ)/float64(reqs)*1000) / 10
+	if t.HasTTFB {
+		out["avgResponseTime"] = int64(math.Round(t.AvgTTFB))
 	}
-	if v := row.F64Ptr("avg_ttfb"); v != nil {
-		out["avgResponseTime"] = int64(math.Round(*v))
+	if t.HasSpeed {
+		out["avgOutputSpeed"] = math.Round(t.AvgSpeed*10) / 10
 	}
-	if v := row.F64Ptr("avg_speed"); v != nil {
-		out["avgOutputSpeed"] = math.Round(*v*10) / 10
-	}
-	out["totalTokens"] = row.I64("total_tokens", 0)
+	out["totalTokens"] = t.TotalTokens
 	return out
+}
+
+// sortRankRows 按 requests 降序、token 降序、名称升序排序并截断到 limit。
+func sortRankRows(rows []store.Row, limit int) []store.Row {
+	sort.SliceStable(rows, func(i, j int) bool {
+		ri, rj := rows[i].I64("requests", 0), rows[j].I64("requests", 0)
+		if ri != rj {
+			return ri > rj
+		}
+		ti, tj := rows[i].I64("total_tokens", 0), rows[j].I64("total_tokens", 0)
+		if ti != tj {
+			return ti > tj
+		}
+		return rows[i].Str("name") < rows[j].Str("name")
+	})
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows
+}
+
+// dashChannelRank 渠道（或带渠道的渠道模型）Top-10 排行：尝试级立方体。
+func dashChannelRank(ctx context.Context, d Deps, dr dashRange, withModel bool) []store.Row {
+	groupBy := []string{"channel_name"}
+	if withModel {
+		groupBy = append(groupBy, "channel_model_name")
+	}
+	m, err := channelStatsRange(ctx, d, dr.since, dr.until, statsFilter{}, groupBy)
+	if err != nil {
+		return nil
+	}
+	rows := make([]store.Row, 0, len(m))
+	for key, v := range m {
+		ch := dimValue(key, 0)
+		if ch == "" {
+			continue
+		}
+		name := ch
+		if withModel {
+			name = dimValue(key, 1)
+			if name == "" {
+				continue
+			}
+		}
+		r := metricRow(name, v, key, groupBy)
+		r["channel_name"] = ch
+		rows = append(rows, r)
+	}
+	return sortRankRows(rows, 10)
+}
+
+// dashModelRank 入口模型 Top-10 排行：请求级立方体（model_name 非空）。
+func dashModelRank(ctx context.Context, d Deps, dr dashRange) []store.Row {
+	m, err := traceStatsRange(ctx, d, dr.since, dr.until, statsFilter{}, []string{"model_name"})
+	if err != nil {
+		return nil
+	}
+	rows := make([]store.Row, 0, len(m))
+	for key, v := range m {
+		name := dimValue(key, 0)
+		if name == "" {
+			continue
+		}
+		rows = append(rows, metricRow(name, v, key, nil))
+	}
+	return sortRankRows(rows, 10)
+}
+
+// dashKeyRank 网关 API Key Top-10 排行：请求级立方体 + api_keys 名称回填；
+// 已删除的 Key 仍以「已删除密钥 #id」占位展示。
+func dashKeyRank(ctx context.Context, d Deps, dr dashRange) []store.Row {
+	m, err := traceStatsRange(ctx, d, dr.since, dr.until, statsFilter{GatewayKeyNotNull: true}, []string{"gateway_api_key_id"})
+	if err != nil {
+		return nil
+	}
+	keyRows, _ := d.Store.QueryReadOnly(ctx, `SELECT id, key_name FROM api_keys`)
+	names := make(map[string]string, len(keyRows))
+	for _, r := range keyRows {
+		n := r.Str("key_name")
+		if n != "" {
+			names[strconv.FormatInt(r.I64("id", 0), 10)] = n
+		}
+	}
+	rows := make([]store.Row, 0, len(m))
+	for key, v := range m {
+		idStr := dimValue(key, 0)
+		if idStr == "" || idStr == "0" {
+			continue
+		}
+		name := names[idStr]
+		if name == "" {
+			name = "已删除密钥 #" + idStr
+		}
+		rows = append(rows, metricRow(name, v, "", nil))
+	}
+	return sortRankRows(rows, 10)
+}
+
+// dashSparklinePoints is how many samples each card sparkline carries.
+const dashSparklinePoints = 32
+
+// dashSparklines returns one downsampled series per stat card (requests /
+// successRate / avgResponseTime / avgOutputSpeed).
+//
+// ≤48h 的窗口用窄表 request_traces 精确分桶（一天量级扫描足够小）；
+// 更长窗口读 log_stats_hourly 立方体并把整点映射到锚定 since 的桶网格。
+func dashSparklines(ctx context.Context, d Deps, dr dashRange) map[string][]float64 {
+	zero := make([]float64, dashSparklinePoints)
+	out := map[string][]float64{
+		"requests":        append([]float64(nil), zero...),
+		"successRate":     append([]float64(nil), zero...),
+		"avgResponseTime": append([]float64(nil), zero...),
+		"avgOutputSpeed":  append([]float64(nil), zero...),
+	}
+
+	span := dr.until.Sub(dr.since)
+	if span <= 0 {
+		return out
+	}
+	bucketSecs := int64(span.Seconds()) / int64(dashSparklinePoints)
+	if bucketSecs < 1 {
+		bucketSecs = 1
+	}
+	sinceMs := dr.since.UnixMilli()
+	untilMs := dr.until.UnixMilli()
+	bucketMs := bucketSecs * 1000
+
+	var rows []store.Row
+	if span <= 48*time.Hour {
+		rows, _ = d.Store.QueryReadOnlyHeavy(ctx, `
+				SELECT CAST((started_at - ?) / ? AS INTEGER) AS bucket,
+				        COUNT(*) AS requests,
+				        COALESCE(SUM(CASE WHEN phase='success' THEN 1 ELSE 0 END),0) AS success,
+				        COALESCE(SUM(CASE WHEN phase='success' AND first_byte_ms>0 THEN first_byte_ms ELSE 0 END),0) AS ttfb_sum,
+				        COALESCE(SUM(CASE WHEN phase='success' AND first_byte_ms>0 THEN 1 ELSE 0 END),0) AS ttfb_count,
+				        COALESCE(SUM(CASE WHEN phase='success' AND completion_tokens>0 AND response_time_ms>0
+				                          THEN completion_tokens*1000.0/response_time_ms ELSE 0 END),0) AS speed_sum,
+				        COALESCE(SUM(CASE WHEN phase='success' AND completion_tokens>0 AND response_time_ms>0 THEN 1 ELSE 0 END),0) AS speed_count
+				   FROM request_traces
+				  WHERE started_at >= ? AND started_at < ?
+				  GROUP BY bucket ORDER BY bucket`,
+			sinceMs, bucketMs, sinceMs, untilMs)
+	} else {
+		h0 := floorHour(dr.since.Unix())
+		h1 := ceilHour(dr.until.Unix())
+		rows, _ = d.Store.QueryReadOnlyHeavy(ctx, `
+				SELECT CAST((hour_bucket * 1000 - ?) / ? AS INTEGER) AS bucket,
+				        COALESCE(SUM(requests),0) AS requests,
+				        COALESCE(SUM(success),0) AS success,
+				        COALESCE(SUM(ttfb_sum),0) AS ttfb_sum,
+				        COALESCE(SUM(ttfb_count),0) AS ttfb_count,
+				        COALESCE(SUM(speed_sum),0) AS speed_sum,
+				        COALESCE(SUM(speed_count),0) AS speed_count
+				   FROM log_stats_hourly
+				  WHERE hour_bucket >= ? AND hour_bucket < ?
+				  GROUP BY bucket ORDER BY bucket`,
+			sinceMs, bucketMs, h0, h1)
+	}
+
+	requests := make([]float64, dashSparklinePoints)
+	successRate := make([]float64, dashSparklinePoints)
+	avgResp := make([]float64, dashSparklinePoints)
+	avgSpeed := make([]float64, dashSparklinePoints)
+
+	lastRate, lastResp, lastSpeed := 0.0, 0.0, 0.0
+	fillFrom := 0
+	for _, r := range rows {
+		b := int(r.I64("bucket", 0))
+		if b < 0 {
+			b = 0
+		}
+		if b >= dashSparklinePoints {
+			b = dashSparklinePoints - 1
+		}
+		reqs := float64(r.I64("requests", 0))
+		succ := float64(r.I64("success", 0))
+		if succ > reqs {
+			succ = reqs
+		}
+		rate := 0.0
+		if reqs > 0 {
+			rate = math.Round(succ/reqs*1000) / 10
+		}
+		resp := 0.0
+		if cnt := r.I64("ttfb_count", 0); cnt > 0 {
+			resp = math.Round(float64(r.I64("ttfb_sum", 0)) / float64(cnt))
+		}
+		speed := 0.0
+		if cnt := r.I64("speed_count", 0); cnt > 0 {
+			if v := r.F64Ptr("speed_sum"); v != nil {
+				speed = math.Round(*v/float64(cnt)*10) / 10
+			}
+		}
+		for i := fillFrom; i <= b; i++ {
+			requests[i] = reqs
+			successRate[i] = rate
+			avgResp[i] = resp
+			avgSpeed[i] = speed
+		}
+		lastRate, lastResp, lastSpeed = rate, resp, speed
+		fillFrom = b + 1
+	}
+	for i := fillFrom; i < dashSparklinePoints; i++ {
+		successRate[i] = lastRate
+		avgResp[i] = lastResp
+		avgSpeed[i] = lastSpeed
+	}
+
+	return map[string][]float64{
+		"requests":        requests,
+		"successRate":     successRate,
+		"avgResponseTime": avgResp,
+		"avgOutputSpeed":  avgSpeed,
+	}
 }
 
 // dashParseInstant parses a dashboard range bound. Accepted shapes:
@@ -692,15 +916,12 @@ func dashParseInstant(s string) (t time.Time, hasTime, ok bool) {
 	if s == "" {
 		return time.Time{}, false, false
 	}
-	// Explicit offset / Z: honour the instant as given.
 	if withOffset, err := time.Parse(time.RFC3339, s); err == nil {
 		return withOffset.UTC(), true, true
 	}
-	// Date-only: Shanghai midnight, whole-day semantics.
 	if d, err := time.ParseInLocation("2006-01-02", s, jtime.Shanghai); err == nil {
 		return d.UTC(), false, true
 	}
-	// Wall-clock timestamp: both 'T' and ' ' separators, seconds optional.
 	normalized := strings.Replace(s, " ", "T", 1)
 	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02T15:04"} {
 		if d, err := time.ParseInLocation(layout, normalized, jtime.Shanghai); err == nil {
@@ -733,107 +954,6 @@ func channelRankList(rows []store.Row, channelIDByName map[string]int64) []map[s
 		out = append(out, item)
 	}
 	return out
-}
-
-// dashSparklinePoints is how many samples each card sparkline carries.
-const dashSparklinePoints = 32
-
-// dashSparklines returns one downsampled series per stat card (requests /
-// successRate / avgResponseTime / avgOutputSpeed), so the four cards can draw
-// a mini trend line without extra queries from the client. A single bucketed
-// range scan feeds all four; buckets are derived from the window length so the
-// scan stays bounded by the selected range.
-func dashSparklines(ctx context.Context, d Deps, dr dashRange) map[string][]float64 {
-	zero := make([]float64, dashSparklinePoints)
-	out := map[string][]float64{
-		"requests":        append([]float64(nil), zero...),
-		"successRate":     append([]float64(nil), zero...),
-		"avgResponseTime": append([]float64(nil), zero...),
-		"avgOutputSpeed":  append([]float64(nil), zero...),
-	}
-
-	span := dr.until.Sub(dr.since)
-	if span <= 0 {
-		return out
-	}
-	bucketSecs := int64(span.Seconds()) / int64(dashSparklinePoints)
-	if bucketSecs < 1 {
-		bucketSecs = 1
-	}
-
-	// Bucket index is derived from the offset from `since` in whole epoch
-	// seconds, so no timezone conversions or floating-point day arithmetic are
-	// needed and the scan uses the created_at index range.
-	rows, _ := d.Store.QueryReadOnlyHeavy(ctx, `
-			SELECT CAST((CAST(STRFTIME('%s', created_at) AS INTEGER) - ?) / ? AS INTEGER) AS bucket,
-			        COUNT(DISTINCT CASE WHEN phase='start' THEN trace_id END) AS requests,
-			        COUNT(DISTINCT CASE WHEN phase='success' THEN trace_id END) AS success,
-			        AVG(CASE WHEN first_byte_ms>0 THEN first_byte_ms END) AS avg_ttfb,
-			        AVG(CASE WHEN phase='success' AND completion_tokens>0 AND response_time_ms>0
-			                 THEN completion_tokens*1000.0/response_time_ms END) AS avg_speed
-			   FROM request_logs INDEXED BY idx_request_logs_created_at_phase_trace
-			  WHERE created_at >= ? AND created_at < ? AND phase IN ('start','success')
-			  GROUP BY bucket`,
-		dr.since.Unix(), bucketSecs,
-		jtime.FormatDefault(dr.since), jtime.FormatDefault(dr.until))
-
-	requests := make([]float64, dashSparklinePoints)
-	successRate := make([]float64, dashSparklinePoints)
-	avgResp := make([]float64, dashSparklinePoints)
-	avgSpeed := make([]float64, dashSparklinePoints)
-
-	// A single row may span several buckets when the range is dense; the row's
-	// bucket marks where its data starts. Later buckets without rows keep the
-	// previous value so the card lines read as a trend rather than a comb.
-	lastRate, lastResp, lastSpeed := 0.0, 0.0, 0.0
-	fillFrom := 0
-	for _, r := range rows {
-		b := int(r.I64("bucket", 0))
-		if b < 0 {
-			b = 0
-		}
-		if b >= dashSparklinePoints {
-			b = dashSparklinePoints - 1
-		}
-		reqs := float64(r.I64("requests", 0))
-		succ := float64(r.I64("success", 0))
-		if succ > reqs {
-			succ = reqs
-		}
-		rate := 0.0
-		if reqs > 0 {
-			rate = math.Round(succ/reqs*1000) / 10
-		}
-		resp := 0.0
-		if v := r.F64Ptr("avg_ttfb"); v != nil {
-			resp = math.Round(*v)
-		}
-		speed := 0.0
-		if v := r.F64Ptr("avg_speed"); v != nil {
-			speed = math.Round(*v*10) / 10
-		}
-		for i := fillFrom; i <= b; i++ {
-			requests[i] = reqs
-			successRate[i] = rate
-			avgResp[i] = resp
-			avgSpeed[i] = speed
-		}
-		lastRate, lastResp, lastSpeed = rate, resp, speed
-		fillFrom = b + 1
-	}
-	// Tail: carry the last known value to the end of the window.
-	for i := fillFrom; i < dashSparklinePoints; i++ {
-		successRate[i] = lastRate
-		avgResp[i] = lastResp
-		avgSpeed[i] = lastSpeed
-	}
-
-	return map[string][]float64{
-		"requests":        requests,
-		"successRate":     successRate,
-		"avgResponseTime": avgResp,
-		"avgOutputSpeed":  avgSpeed,
-	}
 }
 
 // modelRankList maps entry-model rank rows.

@@ -172,6 +172,13 @@ func Migrate(conn *sql.DB) error {
 		return fmt.Errorf("规则关联转动态小组: %w", err)
 	}
 
+	// v2.0.0 请求日志数据模型重构：窄事件表 + payload 拆表 + trace 汇总表 +
+	// 统计立方体（见 schema_v2.go 与 docs/architecture/data-model-redesign.md）。
+	// 按状态幂等执行：旧结构重建回填，新结构只补齐缺失的表/索引。
+	if err := migrateLogSchemaV2(conn); err != nil {
+		return fmt.Errorf("请求日志 v2 结构迁移: %w", err)
+	}
+
 	slog.Info("=== 数据库迁移完成 ===")
 	return nil
 }

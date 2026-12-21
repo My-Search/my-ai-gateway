@@ -606,25 +606,16 @@ func getChannelModelUsageStats(ctx context.Context, st *store.Store, chName stri
 	weekStart := jtime.ShanghaiWeekStart(now)
 	monthStart := jtime.ShanghaiMonthStart(now)
 
-	// All-time stats. This is a pure covering-index scan (no table lookup), so it
-	// is cheap on its own.
-	//
-	// The today/week/month windows deliberately stay separate statements rather
-	// than folding into SUM(CASE WHEN created_at >= ? …) here: folding makes the
-	// one scan evaluate 16 aggregates over every success row of the channel
-	// (measured 166ms on a 200k-row channel), while three targeted scans touch
-	// only the rows inside each window — 0 rows today, 512 this week, 9934 this
-	// month on the same data, 4ms total. The merge only paid off while the period
-	// scans needed a table lookup per row; the v1.47.0 covering index removed
-	// that, so the merge is now a 2.5x regression and was reverted.
-	allRows, _ := st.QueryHeavy(ctx,
+	// v2：累计 / 今日 / 本周 / 本月全部读渠道尝试级统计立方体
+	// （channel_stats_daily：天 × 渠道 × 渠道模型 的小表），不再扫明细表。
+	allRows, _ := st.QueryReadOnlyHeavy(ctx,
 		`SELECT channel_model_name,
-		         COUNT(*) request_count,
+		         COALESCE(SUM(success),0) request_count,
 		         COALESCE(SUM(prompt_tokens),0) pt,
 		         COALESCE(SUM(completion_tokens),0) ct,
 		         COALESCE(SUM(total_tokens),0) tt
-		  FROM request_logs
-		 WHERE phase='success' AND channel_name = ? AND channel_model_name IS NOT NULL AND channel_model_name != ''
+		  FROM channel_stats_daily
+		 WHERE channel_name = ? AND channel_model_name != ''
 		 GROUP BY channel_model_name ORDER BY request_count DESC`, chName)
 
 	periodStats := getPeriodStats(ctx, st, chName, todayStart, weekStart, monthStart)
@@ -735,19 +726,19 @@ func getChannelModelUsageStats(ctx context.Context, st *store.Store, chName stri
 	}
 }
 
+// getPeriodStats 读 channel_stats_daily 立方体，返回各模型今日/本周/本月用量。
 func getPeriodStats(ctx context.Context, st *store.Store, chName string, todayStart, weekStart, monthStart time.Time) map[string]perModelPeriods {
 	result := make(map[string]perModelPeriods)
 	for label, since := range map[string]time.Time{"today": todayStart, "week": weekStart, "month": monthStart} {
-		rows, _ := st.QueryHeavy(ctx,
+		rows, _ := st.QueryReadOnlyHeavy(ctx,
 			`SELECT channel_model_name,
-			         COUNT(*) rc,
+			         COALESCE(SUM(success),0) rc,
 			         COALESCE(SUM(prompt_tokens),0) pt,
 			         COALESCE(SUM(completion_tokens),0) ct,
 			         COALESCE(SUM(total_tokens),0) tt
-			  FROM request_logs
-			 WHERE phase='success' AND channel_name = ? AND channel_model_name IS NOT NULL
-			   AND created_at >= ?
-			 GROUP BY channel_model_name`, chName, jtime.FormatDefault(since))
+			  FROM channel_stats_daily
+			 WHERE channel_name = ? AND channel_model_name != '' AND day >= ?
+			 GROUP BY channel_model_name`, chName, since.In(jtime.Shanghai).Format("2006-01-02"))
 		for _, r := range rows {
 			name := r.Str("channel_model_name")
 			p := result[name]
@@ -789,11 +780,11 @@ var recent30Phases = []string{"success", "fail"}
 // affinity), so the CAST is an identity and ordering by it matches the SQL's own
 // ORDER BY exactly — including legacy space-separated rows.
 type recent30Sample struct {
-	firstByteMs  *int64
-	completion   *int64
-	responseMs   *int64
-	createdAtStr string
-	id           int64
+	firstByteMs *int64
+	completion  *int64
+	responseMs  *int64
+	createdAtMs int64
+	id          int64
 }
 
 // recent30Query fetches up to 30 newest rows per phase over the rows matching
@@ -817,24 +808,23 @@ func recent30Query(ctx context.Context, st *store.Store, where string, scopeArgs
 		args = append(args, phase)
 		args = append(args, scopeArgs...)
 		rows, _ := st.Query(ctx,
-			`SELECT first_byte_ms, completion_tokens, response_time_ms,
-			        CAST(created_at AS TEXT) created_at_txt, id
+			`SELECT first_byte_ms, completion_tokens, response_time_ms, created_at, id
 			   FROM request_logs
 			  WHERE `+where+` `+extraCond+`
 			  ORDER BY created_at DESC, id DESC LIMIT 30`, args...)
 		for _, r := range rows {
 			samples = append(samples, recent30Sample{
-				firstByteMs:  r.I64Ptr("first_byte_ms"),
-				completion:   r.I64Ptr("completion_tokens"),
-				responseMs:   r.I64Ptr("response_time_ms"),
-				createdAtStr: r.Str("created_at_txt"),
-				id:           r.I64("id", 0),
+				firstByteMs: r.I64Ptr("first_byte_ms"),
+				completion:  r.I64Ptr("completion_tokens"),
+				responseMs:  r.I64Ptr("response_time_ms"),
+				createdAtMs: r.I64("created_at", 0),
+				id:          r.I64("id", 0),
 			})
 		}
 	}
 	sort.SliceStable(samples, func(i, j int) bool {
-		if samples[i].createdAtStr != samples[j].createdAtStr {
-			return samples[i].createdAtStr > samples[j].createdAtStr
+		if samples[i].createdAtMs != samples[j].createdAtMs {
+			return samples[i].createdAtMs > samples[j].createdAtMs
 		}
 		return samples[i].id > samples[j].id
 	})

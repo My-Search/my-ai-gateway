@@ -2,15 +2,13 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	_ "modernc.org/sqlite"
-
 	"github.com/my-search/my-ai-gateway/internal/jtime"
 	"github.com/my-search/my-ai-gateway/internal/store"
 )
@@ -31,81 +29,6 @@ func dashTestCtx(rawQuery string) *gin.Context {
 func shanghai(y int, mo time.Month, d, h, mi, s int) time.Time {
 	return time.Date(y, mo, d, h, mi, s, 0, jtime.Shanghai).UTC()
 }
-
-func newDashboardTestStore(t *testing.T) *store.Store {
-	t.Helper()
-	db, err := sql.Open("sqlite", "file::memory:?_pragma=busy_timeout(30000)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A plain ":memory:" database is per-connection; keep one connection so the
-	// schema and rows created below stay visible.
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { db.Close() })
-	if _, err := db.Exec(`CREATE TABLE request_logs (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		trace_id TEXT, phase TEXT, model_name TEXT, channel_name TEXT,
-		channel_model_name TEXT, total_tokens INTEGER DEFAULT 0,
-		first_byte_ms INTEGER, gateway_api_key_id INTEGER, created_at TEXT)`); err != nil {
-		t.Fatal(err)
-	}
-	// The dashboard queries pin this index with INDEXED BY, so it must exist.
-	if _, err := db.Exec(
-		`CREATE INDEX idx_request_logs_created_at_phase_trace ON request_logs(created_at, phase, trace_id)`); err != nil {
-		t.Fatal(err)
-	}
-	// The key ranking joins api_keys for the display name.
-	if _, err := db.Exec(
-		`CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, key_name TEXT NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	// The channel ranking resolves channel ids by name (for favicons).
-	if _, err := db.Exec(
-		`CREATE TABLE channels (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	return store.New(db, nil)
-}
-
-// insertLog writes one request_logs row the way the relay writer does, using
-// the 9-digit fractional-second layout.
-func insertLog(t *testing.T, st *store.Store, traceID, phase string, at time.Time) {
-	t.Helper()
-	if _, err := st.Exec(context.Background(),
-		`INSERT INTO request_logs (trace_id, phase, model_name, channel_name, channel_model_name, created_at)
-		 VALUES (?,?,?,?,?,?)`,
-		traceID, phase, "m1", "c1", "cm1", at.UTC().Format("2006-01-02T15:04:05.000000000")); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// insertKeyLog writes a request_logs row attributed to a gateway API key, with
-// the first-byte / token columns the key ranking aggregates. firstByteMs is
-// written verbatim (0 rows are excluded from avg_time by the >0 predicate).
-func insertKeyLog(t *testing.T, st *store.Store, traceID, phase string, at time.Time,
-	keyID, firstByteMs, tokens int64) {
-	t.Helper()
-	if _, err := st.Exec(context.Background(),
-		`INSERT INTO request_logs
-		   (trace_id, phase, model_name, channel_name, channel_model_name,
-		    gateway_api_key_id, first_byte_ms, total_tokens, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?)`,
-		traceID, phase, "m1", "c1", "cm1", keyID, firstByteMs, tokens,
-		at.UTC().Format("2006-01-02T15:04:05.000000000")); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// insertAPIKey creates an api_keys row with an explicit id so a test can point
-// logs at it (and at ids that intentionally have no row).
-func insertAPIKey(t *testing.T, st *store.Store, id int64, name string) {
-	t.Helper()
-	if _, err := st.Exec(context.Background(),
-		"INSERT INTO api_keys (id, key_name) VALUES (?, ?)", id, name); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // --- parseDashRange --------------------------------------------------------
 
 func TestParseDashRangeDateOnlyKeepsWholeDaySemantics(t *testing.T) {
@@ -313,334 +236,378 @@ func TestDashParseInstant(t *testing.T) {
 	}
 }
 
-// --- trend bucketing -------------------------------------------------------
 
-// trendBuckets runs the real trend endpoint against the given store and returns
-// the response bucket labels plus per-bucket counts for the named series keys.
-// "all" mode exposes success/fail; entry/channel modes key series by model.
-func trendBuckets(t *testing.T, st *store.Store, dr dashRange, mode string, seriesKeys ...string) ([]string, map[string]int64) {
+// --- 以下为 v2（request_traces + 统计立方体）行为测试 ----------------------
+
+func fetchDashStats(t *testing.T, st *store.Store, query string) map[string]any {
 	t.Helper()
-	router := gin.New()
-	registerDashboardRoutes(router.Group("/admin/api"), Deps{Store: st})
-
-	url := "/admin/api/dashboard/today-trend?mode=" + mode +
-		"&range=custom&from=" + dashDateTime(dr.since) +
-		"&to=" + dashDateTime(dr.until.Add(-time.Second))
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest("GET", url, nil))
-	if rec.Code != 200 {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	registerDashboardRoutes(r.Group("/admin/api"), Deps{Store: st, DashCache: NewDashCache()})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/admin/api/dashboard/stats?"+query, nil))
+	if w.Code != 200 {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 	}
-
-	var body struct {
-		Buckets []string           `json:"buckets"`
-		Series  map[string][]int64 `json:"series"`
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, w.Body.String())
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if len(seriesKeys) == 0 {
-		seriesKeys = []string{"success"}
-	}
-	out := make(map[string]int64, len(body.Buckets))
-	for _, key := range seriesKeys {
-		for i, b := range body.Buckets {
-			if i < len(body.Series[key]) {
-				out[b] += body.Series[key][i]
-			}
-		}
-	}
-	return body.Buckets, out
+	return body
 }
 
-// A window longer than 24h must not fold two different days that share the same
-// clock time into a single label (the bug a wall-clock grid would introduce).
-func TestTrendBucketsMultiDayWindowKeepsDaysApart(t *testing.T) {
-	st := newDashboardTestStore(t)
-	insertLog(t, st, "t1", "start", shanghai(2026, 9, 1, 10, 3, 0))
-	insertLog(t, st, "t1", "success", shanghai(2026, 9, 1, 10, 3, 5))
-	insertLog(t, st, "t2", "start", shanghai(2026, 9, 2, 10, 3, 0))
-	insertLog(t, st, "t2", "success", shanghai(2026, 9, 2, 10, 3, 5))
-
-	// 09:30 day1 → 15:00 day2 = 29.5h.
-	dr := dashRange{key: "custom",
-		since: shanghai(2026, 9, 1, 9, 30, 0), until: shanghai(2026, 9, 2, 15, 0, 0)}
-	buckets, counts := trendBuckets(t, st, dr, "all")
-
-	if len(buckets) != 2 {
-		t.Fatalf("buckets = %v, want 2 daily buckets", buckets)
+func totalsMap(t *testing.T, body map[string]any, field string) map[string]any {
+	t.Helper()
+	m, ok := body[field].(map[string]any)
+	if !ok {
+		t.Fatalf("%s is %T: %v", field, body[field], body)
 	}
-	// Buckets start at the window origin, so labels carry the 09:30 offset.
-	if buckets[0] != "2026-09-01 09:30" || buckets[1] != "2026-09-02 09:30" {
-		t.Errorf("buckets = %v, want 09:30-anchored labels", buckets)
-	}
-	for _, b := range buckets {
-		if got, want := counts[b], int64(1); got != want {
-			t.Errorf("counts[%q] = %d, want %d", b, got, want)
-		}
-	}
+	return m
 }
 
-func TestTrendBucketsSubDayWindowUsesTenMinuteGrid(t *testing.T) {
-	st := newDashboardTestStore(t)
-	// 09:30 → 12:00, buckets every 10 minutes from 09:30.
-	insertLog(t, st, "t1", "start", shanghai(2026, 9, 1, 9, 35, 0))
-	insertLog(t, st, "t1", "success", shanghai(2026, 9, 1, 9, 35, 1))
-	insertLog(t, st, "t2", "start", shanghai(2026, 9, 1, 10, 5, 0))
-	insertLog(t, st, "t2", "success", shanghai(2026, 9, 1, 10, 5, 1))
-	// Outside the window: must not appear.
-	insertLog(t, st, "t3", "start", shanghai(2026, 9, 1, 13, 0, 0))
-	insertLog(t, st, "t3", "success", shanghai(2026, 9, 1, 13, 0, 1))
-
-	dr := parseDashRange(dashTestCtx(
-		"range=custom&from=2026-09-01T09:30:00&to=2026-09-01T12:00:00"))
-	buckets, counts := trendBuckets(t, st, dr, "all")
-
-	// 10-minute slots anchored at 09:30, covering the requested span.
-	if len(buckets) < 15 {
-		t.Fatalf("got %d buckets (%v), want at least 15", len(buckets), buckets)
+func rankNames(t *testing.T, body map[string]any, field string) []string {
+	t.Helper()
+	arr, ok := body[field].([]any)
+	if !ok {
+		t.Fatalf("%s is %T: %v", field, body[field], body)
 	}
-	if buckets[0] != "09:30" {
-		t.Errorf("first bucket = %q, want 09:30", buckets[0])
+	out := make([]string, 0, len(arr))
+	for _, it := range arr {
+		m, _ := it.(map[string]any)
+		name, _ := m["name"].(string)
+		out = append(out, name)
 	}
-	if got := counts["09:30"]; got != 1 {
-		t.Errorf("counts[09:30] = %d, want 1", got)
-	}
-	if got := counts["10:00"]; got != 1 {
-		t.Errorf("counts[10:00] = %d, want 1", got)
-	}
-	var total int64
-	for _, v := range counts {
-		total += v
-	}
-	if total != 2 {
-		t.Errorf("total success = %d, want 2 (out-of-window row leaked?)", total)
-	}
+	return out
 }
 
-func TestTrendBucketsDateOnlyCustomMatchesWholeDay(t *testing.T) {
-	st := newDashboardTestStore(t)
-	insertLog(t, st, "t1", "start", shanghai(2026, 9, 1, 0, 0, 0))
-	insertLog(t, st, "t1", "success", shanghai(2026, 9, 1, 0, 0, 1))
-	insertLog(t, st, "t2", "start", shanghai(2026, 9, 1, 23, 59, 59))
-	insertLog(t, st, "t2", "success", shanghai(2026, 9, 1, 23, 59, 59))
-	// Next day: outside a single-day window.
-	insertLog(t, st, "t3", "start", shanghai(2026, 9, 2, 0, 0, 0))
-	insertLog(t, st, "t3", "success", shanghai(2026, 9, 2, 0, 0, 1))
-
-	dr := parseDashRange(dashTestCtx("range=custom&from=2026-09-01&to=2026-09-01"))
-	buckets, counts := trendBuckets(t, st, dr, "all")
-
-	if len(buckets) != 144 {
-		t.Fatalf("got %d buckets, want 144 (00:00..23:50)", len(buckets))
-	}
-	if buckets[0] != "00:00" || buckets[143] != "23:50" {
-		t.Errorf("bucket edges = %q..%q, want 00:00..23:50", buckets[0], buckets[143])
-	}
-	var total int64
-	for _, v := range counts {
-		total += v
-	}
-	if total != 2 {
-		t.Errorf("total success = %d, want 2", total)
-	}
-}
-
-func TestTrendBucketsEntryModeUsesOffsetGrid(t *testing.T) {
-	st := newDashboardTestStore(t)
-	insertLog(t, st, "t1", "start", shanghai(2026, 9, 1, 9, 35, 0))
-	insertLog(t, st, "t2", "start", shanghai(2026, 9, 1, 11, 57, 0))
-
-	dr := dashRange{key: "custom",
-		since: shanghai(2026, 9, 1, 9, 30, 0), until: shanghai(2026, 9, 1, 12, 0, 1)}
-	_, counts := trendBuckets(t, st, dr, "entry", "m1")
-
-	if got := counts["09:30"]; got != 1 {
-		t.Errorf("counts[09:30] = %d, want 1", got)
-	}
-	if got := counts["11:50"]; got != 1 {
-		t.Errorf("counts[11:50] = %d, want 1", got)
-	}
-}
-
-// Legacy clients send date-only params; that request shape must keep working
-// byte-for-byte (whole-day window, 144 ten-minute buckets).
-func TestTrendBucketsLegacyDateOnlyRequest(t *testing.T) {
-	st := newDashboardTestStore(t)
-	insertLog(t, st, "t1", "start", shanghai(2026, 9, 1, 8, 0, 0))
-	insertLog(t, st, "t1", "success", shanghai(2026, 9, 1, 8, 0, 1))
-
-	router := gin.New()
-	registerDashboardRoutes(router.Group("/admin/api"), Deps{Store: st})
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest("GET",
-		"/admin/api/dashboard/today-trend?mode=all&range=custom&from=2026-09-01&to=2026-09-01", nil))
-	if rec.Code != 200 {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	var body struct {
-		Buckets    []string           `json:"buckets"`
-		BucketUnit string             `json:"bucketUnit"`
-		Series     map[string][]int64 `json:"series"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if body.BucketUnit != "10m" {
-		t.Errorf("bucketUnit = %q, want 10m", body.BucketUnit)
-	}
-	if len(body.Buckets) != 144 {
-		t.Fatalf("got %d buckets, want 144", len(body.Buckets))
-	}
-	if body.Buckets[48] != "08:00" {
-		t.Errorf("bucket[48] = %q, want 08:00", body.Buckets[48])
-	}
-	if got := body.Series["success"][48]; got != 1 {
-		t.Errorf("series.success[08:00] = %d, want 1", got)
-	}
-}
-
-// The stats endpoint only needs the store for aggregation queries; with an
-// empty log table it must still answer 200 and report the requested window.
-func TestDashboardStatsEmptyStoreReportsWindow(t *testing.T) {
-	st := newDashboardTestStore(t)
-	router := gin.New()
-	registerDashboardRoutes(router.Group("/admin/api"), Deps{Store: st})
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest("GET",
-		"/admin/api/dashboard/stats?range=custom&from=2026-09-01T09:30:00&to=2026-09-01T12:00:00", nil))
-	if rec.Code != 200 {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	var body struct {
-		Range struct {
-			Key     string `json:"key"`
-			StartAt string `json:"startAt"`
-			EndAt   string `json:"endAt"`
-			Prev    struct {
-				StartAt string `json:"startAt"`
-				EndAt   string `json:"endAt"`
-			} `json:"prev"`
-		} `json:"range"`
-		Totals struct {
-			Requests int64 `json:"requests"`
-		} `json:"totals"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if body.Range.Key != "custom" {
-		t.Errorf("range.key = %q, want custom", body.Range.Key)
-	}
-	if body.Range.StartAt != "2026-09-01T09:30:00" || body.Range.EndAt != "2026-09-01T12:00:00" {
-		t.Errorf("range = %s..%s, want 09:30:00..12:00:00", body.Range.StartAt, body.Range.EndAt)
-	}
-	// Previous window is the same number of seconds immediately before the
-	// current one: [09:30:00, 12:00:01) is 9001s, so prev is [06:59:59, 09:30:00).
-	if body.Range.Prev.StartAt != "2026-09-01T06:59:59" || body.Range.Prev.EndAt != "2026-09-01T09:29:59" {
-		t.Errorf("prev = %s..%s, want 06:59:59..09:29:59",
-			body.Range.Prev.StartAt, body.Range.Prev.EndAt)
-	}
-	if body.Totals.Requests != 0 {
-		t.Errorf("totals.requests = %d, want 0", body.Totals.Requests)
-	}
-}
-
-// The dashboard must ship a per-gateway-key ranking. request_logs only carries
-// gateway_api_key_id (api_key_name holds the *channel* key name), so the
-// handler has to join api_keys for the display name — and a key deleted after
-// its traffic must still appear under a placeholder rather than silently
-// dropping its requests from the window.
-func TestDashboardStatsKeyRankJoinsKeyNames(t *testing.T) {
-	st := newDashboardTestStore(t)
-	insertAPIKey(t, st, 1, "alpha-key")
-
-	// alpha-key: two started traces, one succeeded (avg first byte 100ms).
-	insertKeyLog(t, st, "k1", "start", shanghai(2026, 9, 1, 9, 35, 0), 1, 0, 0)
-	insertKeyLog(t, st, "k1", "success", shanghai(2026, 9, 1, 9, 35, 5), 1, 100, 50)
-	insertKeyLog(t, st, "k2", "start", shanghai(2026, 9, 1, 10, 0, 0), 1, 0, 0)
-	// Key 99 no longer exists in api_keys: still ranked, under a placeholder.
-	insertKeyLog(t, st, "k3", "start", shanghai(2026, 9, 1, 11, 0, 0), 99, 0, 0)
-	insertKeyLog(t, st, "k3", "success", shanghai(2026, 9, 1, 11, 0, 1), 99, 300, 20)
-	// Rows without a gateway key must not surface in the ranking.
-	insertLog(t, st, "k4", "start", shanghai(2026, 9, 1, 11, 30, 0))
-
-	router := gin.New()
-	registerDashboardRoutes(router.Group("/admin/api"), Deps{Store: st})
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest("GET",
-		"/admin/api/dashboard/stats?range=custom&from=2026-09-01T09:30:00&to=2026-09-01T12:00:00", nil))
-	if rec.Code != 200 {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	var body struct {
-		KeyRank []struct {
-			Name        string `json:"name"`
-			Requests    int64  `json:"requests"`
-			Success     int64  `json:"success"`
-			TotalTokens int64  `json:"totalTokens"`
-			AvgTime     int64  `json:"avgTime"`
-		} `json:"keyRank"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if len(body.KeyRank) != 2 {
-		t.Fatalf("keyRank = %+v, want 2 rows (ranked by requests desc)", body.KeyRank)
-	}
-	alpha := body.KeyRank[0]
-	if alpha.Name != "alpha-key" || alpha.Requests != 2 || alpha.Success != 1 {
-		t.Errorf("keyRank[0] = %+v, want alpha-key with 2 requests / 1 success", alpha)
-	}
-	if alpha.TotalTokens != 50 || alpha.AvgTime != 100 {
-		t.Errorf("keyRank[0] tokens/avg = %d/%d, want 50/100", alpha.TotalTokens, alpha.AvgTime)
-	}
-	deleted := body.KeyRank[1]
-	if deleted.Name != "已删除密钥 #99" || deleted.Requests != 1 || deleted.Success != 1 {
-		t.Errorf("keyRank[1] = %+v, want 已删除密钥 #99 with 1 request / 1 success", deleted)
-	}
-}
-
-// The channel ranking must carry the channel id resolved from its name, so the
-// dashboard can request that channel's favicon; a logged name with no channel
-// row (renamed or deleted) stays id-less and falls back to a letter tile. Key
-// rankings must never inherit channel ids even when a key shares the name.
-func TestDashboardStatsChannelRankCarriesChannelID(t *testing.T) {
-	st := newDashboardTestStore(t)
+func insertAPIKey(t *testing.T, st *store.Store, id int64, name string) {
+	t.Helper()
 	if _, err := st.Exec(context.Background(),
-		"INSERT INTO channels (id, name) VALUES (7, 'c1')"); err != nil {
+		"INSERT INTO api_keys (id, key_name, key_value) VALUES (?, ?, ?)",
+		id, name, fmt.Sprintf("sk-%d", id)); err != nil {
 		t.Fatal(err)
 	}
-	insertLog(t, st, "c-1", "start", shanghai(2026, 9, 1, 9, 35, 0))
-	insertLog(t, st, "c-1", "success", shanghai(2026, 9, 1, 9, 35, 1))
-	insertAPIKey(t, st, 1, "c1")
-	insertKeyLog(t, st, "k-1", "start", shanghai(2026, 9, 1, 10, 0, 0), 1, 0, 0)
+}
 
-	router := gin.New()
-	registerDashboardRoutes(router.Group("/admin/api"), Deps{Store: st})
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest("GET",
-		"/admin/api/dashboard/stats?range=custom&from=2026-09-01T09:30:00&to=2026-09-01T12:00:00", nil))
-	if rec.Code != 200 {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+// TestDashboardStatsTotalsRanksAndPrevTotals exercises GET /dashboard/stats over
+// a fixed two-day window (2026-09-01..2026-09-02, Shanghai) whose comparison
+// window is the preceding two days (Aug 30..31): totals, prevTotals, success
+// rate, avg TTFB / speed, and all four rankings come from the stats cubes.
+func TestDashboardStatsTotalsRanksAndPrevTotals(t *testing.T) {
+	st := newV2TestStore(t)
+	insertAPIKey(t, st, 1, "alpha")
+	insertAPIKey(t, st, 2, "beta")
+	// A deleted key: logs point at id 9 which has no api_keys row.
+	insertLogEvents(t, st,
+		// --- previous window: Aug 30 12:00 SH ---
+		logEvent{TraceID: "p1", Phase: "start", At: shanghai(2026, 8, 30, 12, 0, 0), ModelName: "m-prev", GatewayAPIKeyID: 1},
+		logEvent{TraceID: "p1", Phase: "start", At: shanghai(2026, 8, 30, 12, 0, 0).Add(time.Millisecond), ModelName: "m-prev",
+			ChannelName: "c-prev", ChannelModelName: "cm-prev", GatewayAPIKeyID: 1},
+		logEvent{TraceID: "p1", Phase: "success", At: shanghai(2026, 8, 30, 12, 0, 1), ModelName: "m-prev",
+			ChannelName: "c-prev", ChannelModelName: "cm-prev", GatewayAPIKeyID: 1, APIKeyName: "alpha",
+			FirstByteMs: 100, ResponseTimeMs: 1000, PromptTokens: 10, CompletionTokens: 100, TotalTokens: 110},
+
+		// --- current window ---
+		// w1: success on m1 / c1 / cm1 / key 1 (alpha)
+		logEvent{TraceID: "w1", Phase: "start", At: shanghai(2026, 9, 1, 10, 0, 0), ModelName: "m1", GatewayAPIKeyID: 1},
+		logEvent{TraceID: "w1", Phase: "start", At: shanghai(2026, 9, 1, 10, 0, 0).Add(time.Millisecond),
+			ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1", GatewayAPIKeyID: 1},
+		logEvent{TraceID: "w1", Phase: "success", At: shanghai(2026, 9, 1, 10, 0, 1), ModelName: "m1",
+			ChannelName: "c1", ChannelModelName: "cm1", GatewayAPIKeyID: 1, APIKeyName: "alpha",
+			FirstByteMs: 200, ResponseTimeMs: 2000, PromptTokens: 20, CompletionTokens: 200, TotalTokens: 220},
+		// w2: fail on m1 after attempting c2/cm2 (model attempted, no success)
+		logEvent{TraceID: "w2", Phase: "start", At: shanghai(2026, 9, 1, 11, 0, 0), ModelName: "m1", GatewayAPIKeyID: 1},
+		logEvent{TraceID: "w2", Phase: "start", At: shanghai(2026, 9, 1, 11, 0, 0).Add(time.Millisecond),
+			ModelName: "m1", ChannelName: "c2", ChannelModelName: "cm2", GatewayAPIKeyID: 1},
+		logEvent{TraceID: "w2", Phase: "fail", At: shanghai(2026, 9, 1, 11, 0, 1),
+			ModelName: "m1", ChannelName: "c2", ChannelModelName: "cm2", GatewayAPIKeyID: 1, Status: "500", ResponseTimeMs: 300},
+		// w3: success on m2 / c1 / cm1 / key 2 (beta)
+		logEvent{TraceID: "w3", Phase: "start", At: shanghai(2026, 9, 2, 10, 0, 0), ModelName: "m2", GatewayAPIKeyID: 2},
+		logEvent{TraceID: "w3", Phase: "start", At: shanghai(2026, 9, 2, 10, 0, 0).Add(time.Millisecond),
+			ModelName: "m2", ChannelName: "c1", ChannelModelName: "cm1", GatewayAPIKeyID: 2},
+		logEvent{TraceID: "w3", Phase: "success", At: shanghai(2026, 9, 2, 10, 0, 1), ModelName: "m2",
+			ChannelName: "c1", ChannelModelName: "cm1", GatewayAPIKeyID: 2, APIKeyName: "beta",
+			FirstByteMs: 400, ResponseTimeMs: 4000, PromptTokens: 4, CompletionTokens: 40, TotalTokens: 44},
+		// w4: success on m2 / c3 / cm3 / deleted key 9
+		logEvent{TraceID: "w4", Phase: "start", At: shanghai(2026, 9, 2, 11, 0, 0), ModelName: "m2", GatewayAPIKeyID: 9},
+		logEvent{TraceID: "w4", Phase: "start", At: shanghai(2026, 9, 2, 11, 0, 0).Add(time.Millisecond),
+			ModelName: "m2", ChannelName: "c3", ChannelModelName: "cm3", GatewayAPIKeyID: 9},
+		logEvent{TraceID: "w4", Phase: "success", At: shanghai(2026, 9, 2, 11, 0, 1), ModelName: "m2",
+			ChannelName: "c3", ChannelModelName: "cm3", GatewayAPIKeyID: 9, APIKeyName: "gamma",
+			FirstByteMs: 600, ResponseTimeMs: 6000, PromptTokens: 6, CompletionTokens: 60, TotalTokens: 66},
+	)
+
+	body := fetchDashStats(t, st, "range=custom&from=2026-09-01&to=2026-09-02")
+
+	// Totals: 4 traces, 3 success, 1 fail; tokens 220+44+66 = 330;
+	// avg TTFB = (200+400+600)/3 = 400; avg speed = ((200/2)+(40/4)+(60/6))/3 = (100+10+10)/3 = 40.
+	totals := totalsMap(t, body, "totals")
+	if totals["requests"].(float64) != 4 || totals["success"].(float64) != 3 || totals["fail"].(float64) != 1 {
+		t.Errorf("totals requests/success/fail = %v/%v/%v, want 4/3/1", totals["requests"], totals["success"], totals["fail"])
 	}
-	var body struct {
-		ChannelRank []struct {
-			ID   int64  `json:"id"`
-			Name string `json:"name"`
-		} `json:"channelRank"`
-		KeyRank []struct {
-			ID   int64  `json:"id"`
-			Name string `json:"name"`
-		} `json:"keyRank"`
+	if totals["successRate"].(float64) != 75 {
+		t.Errorf("successRate = %v, want 75", totals["successRate"])
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
+	if totals["avgResponseTime"].(float64) != 400 {
+		t.Errorf("avgResponseTime (TTFB) = %v, want 400", totals["avgResponseTime"])
 	}
-	if len(body.ChannelRank) != 1 || body.ChannelRank[0].ID != 7 || body.ChannelRank[0].Name != "c1" {
-		t.Errorf("channelRank = %+v, want c1 with id 7", body.ChannelRank)
+	if totals["avgOutputSpeed"].(float64) != 40 {
+		t.Errorf("avgOutputSpeed = %v, want 40", totals["avgOutputSpeed"])
 	}
-	if len(body.KeyRank) != 1 || body.KeyRank[0].ID != 0 || body.KeyRank[0].Name != "c1" {
-		t.Errorf("keyRank = %+v, want c1 without a channel id", body.KeyRank)
+	if totals["totalTokens"].(float64) != 330 {
+		t.Errorf("totalTokens = %v, want 330", totals["totalTokens"])
+	}
+
+	// prevTotals come from the preceding equal-length window (Aug 30..31).
+	prev := totalsMap(t, body, "prevTotals")
+	if prev["requests"].(float64) != 1 || prev["success"].(float64) != 1 || prev["successRate"].(float64) != 100 {
+		t.Errorf("prevTotals = %v, want 1 request / 100%% success", prev)
+	}
+	if prev["totalTokens"].(float64) != 110 || prev["avgResponseTime"].(float64) != 100 {
+		t.Errorf("prevTotals tokens/avgRT = %v/%v, want 110/100", prev["totalTokens"], prev["avgResponseTime"])
+	}
+
+	// Model ranking: both have 2 requests; m1 wins on tokens (220 vs 110).
+	if got := rankNames(t, body, "modelRank"); fmt.Sprint(got) != "[m1 m2]" {
+		t.Errorf("modelRank = %v, want [m1 m2]", got)
+	}
+	// Channel ranking is attempt-level: c1 (2 attempts, 264 tokens), c3 (1, 66), c2 (1, 0).
+	if got := rankNames(t, body, "channelRank"); fmt.Sprint(got) != "[c1 c3 c2]" {
+		t.Errorf("channelRank = %v, want [c1 c3 c2]", got)
+	}
+	// Channel-model ranking mirrors the channel one.
+	if got := rankNames(t, body, "channelModelRank"); fmt.Sprint(got) != "[cm1 cm3 cm2]" {
+		t.Errorf("channelModelRank = %v, want [cm1 cm3 cm2]", got)
+	}
+	// Key ranking resolves api_keys names; deleted key id 9 falls back to a placeholder.
+	keyNames := rankNames(t, body, "keyRank")
+	if fmt.Sprint(keyNames) != "[alpha 已删除密钥 #9 beta]" {
+		t.Errorf("keyRank = %v, want [alpha 已删除密钥 #9 beta]", keyNames)
+	}
+
+	// Sparklines carry 32 points per card and are zero-filled to the end.
+	sp, ok := body["sparklines"].(map[string]any)
+	if !ok {
+		t.Fatalf("sparklines is %T", body["sparklines"])
+	}
+	for _, k := range []string{"requests", "successRate", "avgResponseTime", "avgOutputSpeed"} {
+		arr, _ := sp[k].([]any)
+		if len(arr) != dashSparklinePoints {
+			t.Errorf("sparklines.%s has %d points, want %d", k, len(arr), dashSparklinePoints)
+		}
+	}
+}
+
+// TestDashboardStatsEmptyStoreReportsWindow keeps the empty-state contract:
+// zero totals, zeroed ranks and a populated range meta block.
+func TestDashboardStatsEmptyStoreReportsWindow(t *testing.T) {
+	st := newV2TestStore(t)
+	body := fetchDashStats(t, st, "range=custom&from=2026-09-01&to=2026-09-02")
+	totals := totalsMap(t, body, "totals")
+	for _, k := range []string{"requests", "success", "fail", "successRate", "avgResponseTime", "avgOutputSpeed", "totalTokens"} {
+		if totals[k].(float64) != 0 {
+			t.Errorf("empty totals[%s] = %v, want 0", k, totals[k])
+		}
+	}
+	for _, f := range []string{"channelRank", "modelRank", "channelModelRank", "keyRank"} {
+		if got := rankNames(t, body, f); got == nil || len(got) != 0 {
+			t.Errorf("empty %s = %v, want []", f, got)
+		}
+	}
+	rng := body["range"].(map[string]any)
+	if rng["start"] != "2026-09-01" || rng["end"] != "2026-09-02" {
+		t.Errorf("range meta = %v", rng)
+	}
+}
+
+// TestDashboardTotalsExactOnSubHourWindow pins the edge correction: the hour
+// cube covers the whole hours 10:00–12:00, and the out-of-window slices are
+// subtracted using request_traces so second-precision windows stay exact.
+func TestDashboardTotalsExactOnSubHourWindow(t *testing.T) {
+	st := newV2TestStore(t)
+	mk := func(id string, at time.Time, tokens int) []logEvent {
+		return []logEvent{
+			{TraceID: id, Phase: "start", At: at, ModelName: "m1"},
+			{TraceID: id, Phase: "success", At: at.Add(time.Second), ModelName: "m1",
+				ChannelName: "c1", ChannelModelName: "cm1", FirstByteMs: 100, ResponseTimeMs: 1000,
+				CompletionTokens: 10, TotalTokens: tokens},
+		}
+	}
+	var events []logEvent
+	// before window (same hour as since): 10:10
+	events = append(events, mk("before", shanghai(2026, 9, 1, 10, 10, 0), 1000)...)
+	// inside: 10:40 and 11:20
+	events = append(events, mk("in1", shanghai(2026, 9, 1, 10, 40, 0), 10)...)
+	events = append(events, mk("in2", shanghai(2026, 9, 1, 11, 20, 0), 20)...)
+	// after window (same hour as until): 11:50
+	events = append(events, mk("after", shanghai(2026, 9, 1, 11, 50, 0), 2000)...)
+	insertLogEvents(t, st, events...)
+
+	// Window 10:30:00 .. 11:30:00 inclusive (until = 11:30:01).
+	body := fetchDashStats(t, st, "range=custom&from=2026-09-01T10:30:00&to=2026-09-01T11:30:00")
+	totals := totalsMap(t, body, "totals")
+	if totals["requests"].(float64) != 2 || totals["success"].(float64) != 2 {
+		t.Errorf("requests/success = %v/%v, want 2/2 (edges must be corrected)", totals["requests"], totals["success"])
+	}
+	if totals["totalTokens"].(float64) != 30 {
+		t.Errorf("totalTokens = %v, want 30 (1000 before + 2000 after excluded)", totals["totalTokens"])
+	}
+}
+
+// TestDashboardTotalsExactOnFullDayWindow checks the common day-aligned path
+// (hour cube only, no edge correction) and Shanghai day boundaries: a trace at
+// 00:30 Shanghai on Sep 1 counts as Sep 1 even though its UTC date is Aug 31.
+func TestDashboardTotalsExactOnFullDayWindow(t *testing.T) {
+	st := newV2TestStore(t)
+	at := shanghai(2026, 9, 1, 0, 30, 0) // 2026-08-31 16:30 UTC
+	insertLogEvents(t, st,
+		logEvent{TraceID: "b1", Phase: "start", At: at, ModelName: "m1"},
+		logEvent{TraceID: "b1", Phase: "success", At: at.Add(time.Second), ModelName: "m1",
+			ChannelName: "c1", ChannelModelName: "cm1", FirstByteMs: 50, ResponseTimeMs: 500, TotalTokens: 9},
+		logEvent{TraceID: "late", Phase: "start", At: shanghai(2026, 9, 2, 0, 10, 0), ModelName: "m1"},
+		logEvent{TraceID: "late", Phase: "success", At: shanghai(2026, 9, 2, 0, 10, 1), ModelName: "m1",
+			ChannelName: "c1", ChannelModelName: "cm1", TotalTokens: 900},
+	)
+	body := fetchDashStats(t, st, "range=custom&from=2026-09-01&to=2026-09-01")
+	totals := totalsMap(t, body, "totals")
+	if totals["requests"].(float64) != 1 || totals["totalTokens"].(float64) != 9 {
+		t.Errorf("Sep 1 totals = requests %v / tokens %v, want 1 / 9", totals["requests"], totals["totalTokens"])
+	}
+}
+
+// fetchTrend runs GET /dashboard/today-trend for a custom window.
+func fetchTrend(t *testing.T, st *store.Store, mode string, since, until time.Time) map[string]any {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	registerDashboardRoutes(r.Group("/admin/api"), Deps{Store: st, DashCache: NewDashCache()})
+	q := "/admin/api/dashboard/today-trend?mode=" + mode +
+		"&range=custom&from=" + dashDateTime(since) + "&to=" + dashDateTime(until.Add(-time.Second))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", q, nil))
+	if w.Code != 200 {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, w.Body.String())
+	}
+	return body
+}
+
+func trendSeries(t *testing.T, body map[string]any, key string) []float64 {
+	t.Helper()
+	series := body["series"].(map[string]any)
+	arr, ok := series[key].([]any)
+	if !ok {
+		t.Fatalf("series[%q] is %T (series=%v)", key, series[key], series)
+	}
+	out := make([]float64, len(arr))
+	for i, v := range arr {
+		out[i] = v.(float64)
+	}
+	return out
+}
+
+// TestTodayTrendSubDayBuckets covers the ≤24h path: 10-minute buckets laid on
+// the window start, computed from request_traces (all/entry) and from the perf
+// index on request_logs (channel).
+func TestTodayTrendSubDayBuckets(t *testing.T) {
+	st := newV2TestStore(t)
+	since := shanghai(2026, 9, 1, 10, 0, 0)
+	until := since.Add(30 * time.Minute) // 3 buckets: 10:00, 10:10, 10:20
+	insertLogEvents(t, st,
+		// bucket 0: success m1 on c1/cm1
+		logEvent{TraceID: "a1", Phase: "start", At: since.Add(1 * time.Minute), ModelName: "m1"},
+		logEvent{TraceID: "a1", Phase: "start", At: since.Add(1*time.Minute + time.Millisecond), ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1"},
+		logEvent{TraceID: "a1", Phase: "success", At: since.Add(2 * time.Minute), ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1", TotalTokens: 5},
+		// bucket 1: fail m2 (attempted c2/cm2), no success
+		logEvent{TraceID: "b1", Phase: "start", At: since.Add(12 * time.Minute), ModelName: "m2"},
+		logEvent{TraceID: "b1", Phase: "start", At: since.Add(12*time.Minute + time.Millisecond), ModelName: "m2", ChannelName: "c2", ChannelModelName: "cm2"},
+		logEvent{TraceID: "b1", Phase: "fail", At: since.Add(13 * time.Minute), ModelName: "m2", ChannelName: "c2", ChannelModelName: "cm2", Status: "500"},
+		// bucket 2: success m1 again
+		logEvent{TraceID: "c1", Phase: "start", At: since.Add(25 * time.Minute), ModelName: "m1"},
+		logEvent{TraceID: "c1", Phase: "start", At: since.Add(25*time.Minute + time.Millisecond), ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1"},
+		logEvent{TraceID: "c1", Phase: "success", At: since.Add(26 * time.Minute), ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1", TotalTokens: 7},
+	)
+
+	all := fetchTrend(t, st, "all", since, until)
+	if all["bucketUnit"] != "10m" {
+		t.Fatalf("bucketUnit = %v, want 10m", all["bucketUnit"])
+	}
+	buckets := all["buckets"].([]any)
+	if len(buckets) != 3 || buckets[0] != "10:00" || buckets[1] != "10:10" || buckets[2] != "10:20" {
+		t.Fatalf("buckets = %v, want [10:00 10:10 10:20]", buckets)
+	}
+	if got := trendSeries(t, all, "success"); fmt.Sprint(got) != "[1 0 1]" {
+		t.Errorf("all success = %v, want [1 0 1]", got)
+	}
+	if got := trendSeries(t, all, "fail"); fmt.Sprint(got) != "[0 1 0]" {
+		t.Errorf("all fail = %v, want [0 1 0]", got)
+	}
+
+	entry := fetchTrend(t, st, "entry", since, until)
+	if got := trendSeries(t, entry, "m1"); fmt.Sprint(got) != "[1 0 1]" {
+		t.Errorf("entry m1 = %v, want [1 0 1]", got)
+	}
+	if got := trendSeries(t, entry, "m2"); fmt.Sprint(got) != "[0 1 0]" {
+		t.Errorf("entry m2 = %v, want [0 1 0]", got)
+	}
+
+	channel := fetchTrend(t, st, "channel", since, until)
+	if got := trendSeries(t, channel, "c1/cm1"); fmt.Sprint(got) != "[1 0 1]" {
+		t.Errorf("channel c1/cm1 = %v, want [1 0 1]", got)
+	}
+	if got := trendSeries(t, channel, "c2/cm2"); fmt.Sprint(got) != "[0 1 0]" {
+		t.Errorf("channel c2/cm2 = %v, want [0 1 0]", got)
+	}
+}
+
+// TestTodayTrendLongWindowUsesHourlyCubes covers the >24h path: buckets are
+// calendar days and counts come from the hourly cubes.
+func TestTodayTrendLongWindowUsesHourlyCubes(t *testing.T) {
+	st := newV2TestStore(t)
+	since := shanghai(2026, 9, 1, 0, 0, 0)
+	until := since.AddDate(0, 0, 3) // Sep 1, 2, 3
+	var events []logEvent
+	days := []time.Time{
+		shanghai(2026, 9, 1, 10, 0, 0),
+		shanghai(2026, 9, 1, 11, 0, 0),
+		shanghai(2026, 9, 3, 9, 0, 0),
+	}
+	for i, at := range days {
+		id := fmt.Sprintf("d%d", i)
+		events = append(events,
+			logEvent{TraceID: id, Phase: "start", At: at, ModelName: "m1"},
+			logEvent{TraceID: id, Phase: "start", At: at.Add(time.Millisecond), ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1"},
+			logEvent{TraceID: id, Phase: "success", At: at.Add(time.Second), ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1", TotalTokens: 1},
+		)
+	}
+	// One failed trace on Sep 2.
+	failAt := shanghai(2026, 9, 2, 8, 0, 0)
+	events = append(events,
+		logEvent{TraceID: "f", Phase: "start", At: failAt, ModelName: "m1"},
+		logEvent{TraceID: "f", Phase: "start", At: failAt.Add(time.Millisecond), ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1"},
+		logEvent{TraceID: "f", Phase: "fail", At: failAt.Add(time.Second), ModelName: "m1", ChannelName: "c1", ChannelModelName: "cm1", Status: "500"},
+	)
+	insertLogEvents(t, st, events...)
+
+	all := fetchTrend(t, st, "all", since, until)
+	if all["bucketUnit"] != "1d" {
+		t.Fatalf("bucketUnit = %v, want 1d", all["bucketUnit"])
+	}
+	buckets := all["buckets"].([]any)
+	if len(buckets) != 3 || buckets[0] != "2026-09-01" || buckets[2] != "2026-09-03" {
+		t.Fatalf("buckets = %v, want 2026-09-01..03", buckets)
+	}
+	if got := trendSeries(t, all, "success"); fmt.Sprint(got) != "[2 0 1]" {
+		t.Errorf("all success = %v, want [2 0 1]", got)
+	}
+	if got := trendSeries(t, all, "fail"); fmt.Sprint(got) != "[0 1 0]" {
+		t.Errorf("all fail = %v, want [0 1 0]", got)
+	}
+	channel := fetchTrend(t, st, "channel", since, until)
+	if got := trendSeries(t, channel, "c1/cm1"); fmt.Sprint(got) != "[2 1 1]" {
+		t.Errorf("channel c1/cm1 = %v, want [2 1 1]", got)
 	}
 }

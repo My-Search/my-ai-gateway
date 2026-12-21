@@ -267,8 +267,14 @@ func (w *LogWriter) insertAndPublish(ctx context.Context, log *models.RequestLog
 	// terminal log row must still be written rather than silently dropped.
 	ctx = context.WithoutCancel(ctx)
 
-	// Use the same format as logSimple for consistent SQLite query comparisons.
-	now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000")
+	// v2：created_at 统一为 UTC epoch 毫秒整数（与迁移后的历史数据口径一致）。
+	now := time.Now().UTC()
+	var nowMs int64
+	if log.CreatedAt.T != nil {
+		nowMs = log.CreatedAt.T.UTC().UnixMilli()
+	} else {
+		nowMs = now.UnixMilli()
+	}
 	var gwID any
 	if log.GatewayAPIKeyID != nil {
 		gwID = *log.GatewayAPIKeyID
@@ -281,10 +287,8 @@ func (w *LogWriter) insertAndPublish(ctx context.Context, log *models.RequestLog
 	if log.FirstByteMs != nil {
 		fb = *log.FirstByteMs
 	}
-	var apiKeyName any
-	if log.APIKeyName != nil {
-		apiKeyName = *log.APIKeyName
-	}
+	// api_key_name 在 v2 表里是 NOT NULL DEFAULT ''：nil 统一落空串。
+	apiKeyName := models.DerefStr(log.APIKeyName, "")
 	// route_source 可空：非粘性路由留 NULL，前端据此不显示徽章。
 	var routeSource any
 	if log.RouteSource != nil && *log.RouteSource != "" {
@@ -316,7 +320,7 @@ func (w *LogWriter) insertAndPublish(ctx context.Context, log *models.RequestLog
 		rt, fb,
 		models.DerefInt(log.PromptTokens, 0), models.DerefInt(log.CompletionTokens, 0),
 		models.DerefInt(log.TotalTokens, 0),
-		models.DerefStr(log.ReasoningEffort, ""), routeSource, protocol, now)
+		models.DerefStr(log.ReasoningEffort, ""), routeSource, protocol, nowMs)
 
 	if err != nil {
 		slog.Warn("写入请求日志失败", "traceId", log.TraceID, "phase", log.Phase, "error", err)
@@ -325,6 +329,9 @@ func (w *LogWriter) insertAndPublish(ctx context.Context, log *models.RequestLog
 
 	// Fill in the auto-generated ID so the frontend can deduplicate properly.
 	log.ID = id
+
+	// 增量维护 request_traces 与统计立方体（失败只记警告，不影响主写入）。
+	w.applyLogToAggregates(ctx, log, nowMs)
 
 	// Broadcast to SSE subscribers (non-blocking).
 	if w.sseService != nil {
@@ -433,19 +440,34 @@ func (w *LogWriter) flushPendingRequestData(ctx context.Context, traceID, finalP
 	if len(sets) == 0 {
 		return
 	}
-	args = append(args, traceID)
+	_ = args
 
-	q := "UPDATE request_logs SET "
-	for i, s := range sets {
-		if i > 0 {
-			q += ", "
-		}
-		q += s
+	// v2：原始请求头/体单独存 request_log_payloads（按 trace 1:1），
+	// 并把 request_traces.has_payload 置 1 供列表直接判断「是否可查看原始请求」。
+	nowMs := time.Now().UTC().UnixMilli()
+	_, err := w.store.Exec(ctx,
+		`INSERT INTO request_log_payloads (trace_id, log_id, created_at, request_headers, request_body)
+		 SELECT ?, COALESCE((SELECT id FROM request_logs
+		                      WHERE trace_id = ? AND phase = 'start' AND channel_name = ''
+		                      ORDER BY id LIMIT 1), 0), ?, ?, ?
+		 ON CONFLICT(trace_id) DO UPDATE SET
+		   request_headers = COALESCE(excluded.request_headers, request_headers),
+		   request_body = COALESCE(excluded.request_body, request_body)`,
+		traceID, traceID, nowMs,
+		nullIfEmpty(pending.Headers), nullIfEmpty(pending.Body))
+	if err == nil {
+		_, err = w.store.Exec(ctx, `UPDATE request_traces SET has_payload = 1 WHERE trace_id = ?`, traceID)
 	}
-	q += " WHERE trace_id = ? AND phase = 'start'"
-	if _, err := w.store.Exec(ctx, q, args...); err != nil {
+	if err != nil {
 		slog.Warn("保存原始请求数据失败", "traceId", traceID, "saveLevel", level, "error", err)
 	}
+}
+
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func parseSaveLevel(v string) requestDataSaveLevel {

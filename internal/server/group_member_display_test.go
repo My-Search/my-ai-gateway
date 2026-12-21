@@ -27,7 +27,7 @@ func TestFillGroupMemberDisplayPerfAndProbe(t *testing.T) {
 		"INSERT INTO model_group_members (group_id, channel_model_id, enabled) VALUES (?, ?, 1)", groupID, cm)
 
 	// 24h 性能样本：TTFT 1200ms、100 tokens / 1000ms → 100 tokens/s。
-	recent := jtime.FormatApp(time.Now().UTC().Add(-time.Hour))
+	recent := time.Now().UTC().Add(-time.Hour).UnixMilli()
 	if _, err := st.Insert(ctx,
 		`INSERT INTO request_logs (trace_id, channel_name, channel_model_name, phase, first_byte_ms, completion_tokens, response_time_ms, created_at)
 		 VALUES ('t', 'ch-member', 'member-model', 'success', 1200, 100, 1000, ?)`, recent); err != nil {

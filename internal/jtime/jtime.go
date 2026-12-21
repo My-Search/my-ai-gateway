@@ -139,11 +139,22 @@ func ShanghaiMonthStart(t time.Time) time.Time {
 }
 
 // ScanTime converts a database column value into an optional *time.Time.
-// NULL / empty values produce nil so JSON emits null.
+// NULL / empty values produce nil so JSON emits null. Integer values are
+// interpreted as UTC epoch milliseconds (the v2 log schema stores createdAt
+// as INTEGER ms).
 func ScanTime(v any) *time.Time {
 	switch x := v.(type) {
 	case nil:
 		return nil
+	case int64:
+		t := time.UnixMilli(x).UTC()
+		return &t
+	case int:
+		t := time.UnixMilli(int64(x)).UTC()
+		return &t
+	case float64:
+		t := time.UnixMilli(int64(x)).UTC()
+		return &t
 	case time.Time:
 		t := x.UTC()
 		return &t

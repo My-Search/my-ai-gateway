@@ -515,19 +515,22 @@ func runLogCleanup(ctx context.Context, st *store.Store, cfgSvc *service.ConfigS
 		retentionDays = 7
 	}
 
-	// 1. Delete whole log rows past the retention window.
-	//
-	// The predicate is split in two so the scan stays sargable. `datetime(created_at)`
-	// alone wraps the column and forces a full table scan (~2.8s at 4M rows); a bare
-	// `created_at < 'YYYY-MM-DD'` prefix lets SQLite open idx_request_logs_created_at
-	// and then filter only that day's rows exactly (~55ms). The coarse date is the
-	// UTC date of the cutoff, which is always <= the cutoff instant, so the pair is a
-	// superset-then-trim, not a semantic change.
-	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
-	if n, err := st.Exec(ctx,
-		"DELETE FROM request_logs WHERE created_at < ? AND datetime(created_at) < datetime(?)",
-		cutoff.Format("2006-01-02"), jtime.FormatDefault(cutoff)); err == nil && n > 0 {
-		slog.Info("清理过期日志", "days", retentionDays, "rows", n)
+	// v2：原始日志三张表的时间列都是 UTC epoch 毫秒整数，清理直接走范围索引；
+	// 统计立方体（log_stats_* / channel_stats_*）不随原始日志删除，历史用量
+	// 图表、仪表盘统计不受保留天数影响。
+	cutoffMs := time.Now().UTC().AddDate(0, 0, -retentionDays).UnixMilli()
+	var cleaned int64
+	for _, stmt := range []string{
+		"DELETE FROM request_log_payloads WHERE created_at < ?",
+		"DELETE FROM request_logs WHERE created_at < ?",
+		"DELETE FROM request_traces WHERE started_at < ?",
+	} {
+		if n, err := st.Exec(ctx, stmt, cutoffMs); err == nil {
+			cleaned += n
+		}
+	}
+	if cleaned > 0 {
+		slog.Info("清理过期日志", "days", retentionDays, "rows", cleaned)
 	}
 
 	// 2. Raw request data TTL (0 = follow log retention).
@@ -593,20 +596,28 @@ func runLogCleanup(ctx context.Context, st *store.Store, cfgSvc *service.ConfigS
 // correlated on purpose — rewriting it as an IN list is slower, not faster,
 // because SQLite then drives the scan from the trace index.
 func cleanExpiredRequestData(ctx context.Context, st *store.Store, ttlHours, retryFailTTLHours int) (int64, int64) {
-	retryFailCutoff := time.Now().UTC().Add(-time.Duration(retryFailTTLHours) * time.Hour)
-	normalCutoff := time.Now().UTC().Add(-time.Duration(ttlHours) * time.Hour)
+	retryFailCutoffMs := time.Now().UTC().Add(-time.Duration(retryFailTTLHours) * time.Hour).UnixMilli()
+	normalCutoffMs := time.Now().UTC().Add(-time.Duration(ttlHours) * time.Hour).UnixMilli()
 
+	// v2：payload 独立成表，直接按 created_at 索引删除；是否重试/失败通过
+	// request_logs(trace_id, ...) 索引探测。
 	n1, _ := st.Exec(ctx,
-		`UPDATE request_logs SET request_headers = NULL, request_body = NULL
-		  WHERE (request_headers IS NOT NULL OR request_body IS NOT NULL)
-		    AND EXISTS (SELECT 1 FROM request_logs b WHERE b.trace_id = request_logs.trace_id AND b.phase IN ('retry','fail'))
-		    AND created_at < ? AND datetime(created_at) < datetime(?)`,
-		retryFailCutoff.Format("2006-01-02"), jtime.FormatDefault(retryFailCutoff))
+		`DELETE FROM request_log_payloads
+		  WHERE created_at < ?
+		    AND EXISTS (SELECT 1 FROM request_logs b
+		                 WHERE b.trace_id = request_log_payloads.trace_id AND b.phase IN ('retry','fail'))`,
+		retryFailCutoffMs)
 	n2, _ := st.Exec(ctx,
-		`UPDATE request_logs SET request_headers = NULL, request_body = NULL
-		  WHERE (request_headers IS NOT NULL OR request_body IS NOT NULL)
-		    AND NOT EXISTS (SELECT 1 FROM request_logs b WHERE b.trace_id = request_logs.trace_id AND b.phase IN ('retry','fail'))
-		    AND created_at < ? AND datetime(created_at) < datetime(?)`,
-		normalCutoff.Format("2006-01-02"), jtime.FormatDefault(normalCutoff))
+		`DELETE FROM request_log_payloads
+		  WHERE created_at < ?
+		    AND NOT EXISTS (SELECT 1 FROM request_logs b
+		                     WHERE b.trace_id = request_log_payloads.trace_id AND b.phase IN ('retry','fail'))`,
+		normalCutoffMs)
+	if n1+n2 > 0 {
+		_, _ = st.Exec(ctx,
+			`UPDATE request_traces SET has_payload = 0
+			  WHERE has_payload = 1
+			    AND NOT EXISTS (SELECT 1 FROM request_log_payloads p WHERE p.trace_id = request_traces.trace_id)`)
+	}
 	return n1, n2
 }
