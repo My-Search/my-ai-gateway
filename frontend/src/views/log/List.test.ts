@@ -48,8 +48,13 @@ vi.stubGlobal('IntersectionObserver', IOMock)
 
 import LogList from './List.vue'
 
+/** 当前筛选是「本月」，测试里的 SSE 日志必须落在本月内，否则会被筛选丢弃 */
+function isoAt(offsetSeconds: number): string {
+  return new Date(Date.now() + offsetSeconds * 1000).toISOString()
+}
+
 function makeLog(over: Partial<RequestLog> & { id: number; traceId: string }): RequestLog {
-  return { phase: 'start', createdAt: '2026-09-25T10:00:00Z', ...over }
+  return { phase: 'start', createdAt: isoAt(0), ...over }
 }
 
 function makeTrace(traceId: string, logs: RequestLog[], over: Partial<LogTrace> = {}): LogTrace {
@@ -121,7 +126,7 @@ describe('请求日志页 - 性能重构回归', () => {
     // 预热：第一条推送会把 sseConnected 由 false 翻成 true，那次渲染有额外的响应式来源，
     // 不能用来检验 triggerRef。这条 start 与已有 start 同组，明细行数不变。
     sseCallbacks!.onLog!(
-      makeLog({ id: 2, traceId: 't1', phase: 'start', createdAt: '2026-09-25T10:00:02Z' }),
+      makeLog({ id: 2, traceId: 't1', phase: 'start', createdAt: isoAt(2) }),
     )
     await flushSse(wrapper)
     expect(wrapper.findAll('.log-entry').length).toBe(1)
@@ -129,7 +134,7 @@ describe('请求日志页 - 性能重构回归', () => {
     // 真正的检验：此时 sseConnected / sseReconnecting / 展开集合都不再变化，
     // 界面刷新完全依赖 flushSseBuffer 末尾的 triggerRef。
     sseCallbacks!.onLog!(
-      makeLog({ id: 3, traceId: 't1', phase: 'retry', createdAt: '2026-09-25T10:00:05Z', responseTimeMs: 42 }),
+      makeLog({ id: 3, traceId: 't1', phase: 'retry', createdAt: isoAt(5), responseTimeMs: 42 }),
     )
     await flushSse(wrapper)
 
@@ -158,12 +163,34 @@ describe('请求日志页 - 性能重构回归', () => {
     expect(rows[0].find('.model-tag').text()).toBe('claude-3')
   })
 
+  it('SSE 推送不属于当前筛选月份的新 trace 时不会插入列表', async () => {
+    listMock.mockResolvedValueOnce(listResponse([]))
+    const wrapper = await mountPage()
+    expect(wrapper.findAll('.log-trace').length).toBe(0)
+
+    // 40 天前的日志不在「本月」筛选范围内，应被 SSE 过滤丢弃，不能污染列表
+    sseCallbacks!.onLog!(
+      makeLog({ id: 1, traceId: 'old-trace', phase: 'start', createdAt: isoAt(-40 * 24 * 3600) }),
+    )
+    await flushSse(wrapper)
+
+    expect(wrapper.findAll('.log-trace').length).toBe(0)
+  })
+
+  it('totalKnown=false（冷计数后台进行中）时页脚不显示误导性的 0 条', async () => {
+    const base = listResponse([makeTrace('t1', [makeLog({ id: 1, traceId: 't1', phase: 'success' })])])
+    listMock.mockResolvedValueOnce({ data: { ...base.data, total: 0, totalKnown: false } })
+    const wrapper = await mountPage()
+    expect(wrapper.text()).toContain('已加载全部记录')
+    expect(wrapper.text()).not.toContain('已加载全部 0 条记录')
+  })
+
   it('展开 trace 后明细行展示预计算的耗时文本', async () => {
     listMock.mockResolvedValueOnce(
       listResponse([
         makeTrace('t1', [
           makeLog({ id: 1, traceId: 't1', phase: 'start' }),
-          makeLog({ id: 2, traceId: 't1', phase: 'success', responseTimeMs: 88, createdAt: '2026-09-25T10:00:01Z' }),
+          makeLog({ id: 2, traceId: 't1', phase: 'success', responseTimeMs: 88, createdAt: isoAt(1) }),
         ]),
       ]),
     )
@@ -184,10 +211,10 @@ describe('请求日志页 - 性能重构回归', () => {
         makeTrace('t1', [
           makeLog({ id: 1, traceId: 't1', phase: 'start', channelName: 'ch-a', routeSource: 'sticky' }),
           makeLog({ id: 2, traceId: 't1', phase: 'success', channelName: 'ch-a', responseTimeMs: 50,
-            createdAt: '2026-09-25T10:00:01Z', routeSource: 'sticky' }),
+            createdAt: isoAt(1), routeSource: 'sticky' }),
           // 未标记的候选（非粘性小组 / 直连关联）不应出现徽章。
           makeLog({ id: 3, traceId: 't1', phase: 'start', channelName: 'ch-b',
-            createdAt: '2026-09-25T10:00:02Z' }),
+            createdAt: isoAt(2) }),
         ]),
       ]),
     )
@@ -253,7 +280,7 @@ describe('请求日志页 - 性能重构回归', () => {
             routeSource: 'sticky_fallback' }),
           // 同一候选随后以「熔断跳过」终结；两组同徽章，最终组以 skip 呈灰色。
           makeLog({ id: 2, traceId: 't1', phase: 'skip', channelName: 'ch-b',
-            message: '已熔断跳过 ch-b', createdAt: '2026-09-25T10:00:01Z',
+            message: '已熔断跳过 ch-b', createdAt: isoAt(1),
             routeSource: 'sticky_fallback' }),
         ]),
       ]),
@@ -316,7 +343,7 @@ describe('请求日志页 - 性能重构回归', () => {
             protocol: 'anthropic-messages' }),
           // 候选/终态行不带 protocol，不应重复出现徽章。
           makeLog({ id: 2, traceId: 't1', phase: 'success', channelName: 'ch-a', responseTimeMs: 50,
-            createdAt: '2026-09-25T10:00:01Z' }),
+            createdAt: isoAt(1) }),
         ]),
       ]),
     )
@@ -340,7 +367,7 @@ describe('请求日志页 - 性能重构回归', () => {
         makeTrace('t1', [
           makeLog({ id: 1, traceId: 't1', phase: 'start', modelName: 'gpt-4o' }),
           makeLog({ id: 2, traceId: 't1', phase: 'success', channelName: 'ch-a', responseTimeMs: 50,
-            createdAt: '2026-09-25T10:00:01Z' }),
+            createdAt: isoAt(1) }),
         ]),
       ]),
     )
@@ -358,7 +385,7 @@ describe('请求日志页 - 性能重构回归', () => {
           makeLog({ id: 1, traceId: 't1', phase: 'start', modelName: 'gpt-4o',
             protocol: 'brand-new-proto' as never }),
           makeLog({ id: 2, traceId: 't1', phase: 'success', channelName: 'ch-a', responseTimeMs: 50,
-            createdAt: '2026-09-25T10:00:01Z' }),
+            createdAt: isoAt(1) }),
         ]),
       ]),
     )
@@ -380,7 +407,7 @@ describe('请求日志页 - 性能重构回归', () => {
           makeLog({ id: 1, traceId: 't1', phase: 'start', modelName: 'gpt-4o', message: '请求开始',
             protocol: 'openai-responses' }),
           makeLog({ id: 2, traceId: 't1', phase: 'success', channelName: 'ch-a', responseTimeMs: 50,
-            createdAt: '2026-09-25T10:00:01Z' }),
+            createdAt: isoAt(1) }),
         ]),
       ]),
     )

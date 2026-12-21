@@ -53,6 +53,12 @@ http.interceptors.response.use(
       return Promise.reject(Object.assign(new Error(msg), { status: error.response.status }))
     }
     if (error.request) {
+      // 请求已发出但没收到响应：区分「超时」与「连不上」。
+      // 超时通常是查询太慢（如大数据量下的日志筛选），提示用户缩小范围；
+      // 以前两者都报「网络错误」，会让用户误以为是后端挂了。
+      if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+        return Promise.reject(Object.assign(new Error('请求超时，请稍后重试或缩小筛选范围'), { timeout: true }))
+      }
       return Promise.reject(new Error('网络错误，请检查服务器是否正常运行'))
     }
     return Promise.reject(error)

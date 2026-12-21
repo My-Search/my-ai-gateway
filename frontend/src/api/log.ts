@@ -13,6 +13,8 @@ export interface RequestLog {
   channelName?: string
   channelModelName?: string
   modelName?: string
+  /** 网关 API Key 主键；后端列表/SSE 均会返回，用于按当前筛选实时过滤推送 */
+  gatewayApiKeyId?: number | null
   phase: string
   status?: string
   message?: string
@@ -65,6 +67,8 @@ export interface LogFilters {
 export interface LogsResponse {
   data: LogTrace[]
   total: number
+  /** false 表示服务端冷计数仍在后台进行（首屏不再被 total 阻塞），total 暂为 0 */
+  totalKnown?: boolean
   offset: number
   limit: number
   hasMore: boolean
@@ -78,7 +82,10 @@ export const logApi = {
     if (filters?.apiKeyName) params.apiKeyName = filters.apiKeyName
     if (filters?.startTime) params.startTime = filters.startTime
     if (filters?.endTime) params.endTime = filters.endTime
-    return http.get<LogsResponse>('/logs', { params, signal })
+    // 服务端对单次请求最多等 90s（超时返回可读的 504 提示）。默认 30s 会在
+    // 大数据量筛选/深翻页时提前打断，用户只看到模糊的「网络错误/加载失败」。
+    // 正常首页仍是毫秒级返回，不影响交互。
+    return http.get<LogsResponse>('/logs', { params, signal, timeout: 120_000 })
   },
   clean() {
     return http.post<{ success: boolean; message: string }>('/logs/clean')

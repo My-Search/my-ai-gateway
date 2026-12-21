@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -24,6 +25,29 @@ import (
 // can still populate DashCache for the next poll instead of being cancelled
 // and re-run from scratch.
 const usageChartQueryTimeout = 2 * time.Minute
+
+// logListQueryTimeout bounds one list request end to end (cold-count grace
+// wait + trace walk/fallback + per-trace detail fetch). It sits below the
+// front-end's 120s timeout so the browser gets an actionable JSON error
+// (504, "缩小筛选范围") instead of a generic network failure when a
+// pathological page really cannot finish. Client disconnects still cancel the
+// request immediately through c.Request.Context().
+const logListQueryTimeout = 90 * time.Second
+
+// traceCountWait bounds how long a cold list request waits for the total
+// count. The page itself (walk + detail) is fast and does not depend on the
+// count; a count that finishes within this grace window is returned inline
+// (small databases, warm OS cache), otherwise the page is served without it
+// and the count keeps running in the background to warm the cache for the
+// next request. Before this, a cold count ran synchronously on the request
+// path and could exceed the browser timeout all by itself.
+const traceCountWait = 300 * time.Millisecond
+
+// logListMaxLimit caps the requested page size. The detail query embeds one
+// bind placeholder per trace, and SQLite rejects statements above its variable
+// limit; an unbounded limit from the query string could also turn one request
+// into a huge IN (...) lookup. 200 is well above the UI's fixed page of 50.
+const logListMaxLimit = 200
 
 // requestLogListColumns excludes request_headers / request_body: the list API
 // never returns them, and reading them here would pull every saved payload
@@ -229,6 +253,14 @@ func listTracePageWalk(ctx context.Context, st *store.Store, w string, args []an
 // first request, and serving a just-expired entry while refreshing in the
 // background means the expiry itself never lands on a user's request either.
 //
+// A cold miss is special: the list page does not need the total to render, so
+// instead of blocking the request on a multi-second scan the count is started
+// in the background (single-flight through BeginRefresh) and waited for at
+// most traceCountWait. known=false tells the handler the total is not
+// available yet; the next request finds it fresh in the cache. Errors are
+// logged and reported as unknown rather than failing a list page that can be
+// rendered perfectly well without a footer total.
+//
 // useRangeIndex pins the count to idx_request_logs_created_at_phase_trace. Left
 // to itself the planner answers a bounded window by scanning the whole
 // idx_request_logs_trace_id_created_at index (it is covering, and the estimated
@@ -236,7 +268,10 @@ func listTracePageWalk(ctx context.Context, st *store.Store, w string, args []an
 // 3.9s vs 1.0s for one month at 4M rows. The pin only pays off while the range
 // is selective — over a year or with no time filter the full index scan really
 // is cheaper (7.5s vs 13.9s) — so the caller sets it from the window length.
-func (d Deps) cachedTraceCount(ctx context.Context, w string, args []any, useRangeIndex bool) (int64, error) {
+// When a dimension filter is present the caller must NOT pin it: the
+// created_at index lacks model_name / gateway_api_key_id, so pinning would
+// force a table lookup per row instead of using the dedicated covering index.
+func (d Deps) cachedTraceCount(ctx context.Context, w string, args []any, useRangeIndex bool) (int64, bool) {
 	var sig strings.Builder
 	sig.WriteString(w)
 	for _, a := range args {
@@ -246,6 +281,15 @@ func (d Deps) cachedTraceCount(ctx context.Context, w string, args []any, useRan
 	to := sig.String()
 
 	const cacheKey = "log-list-total"
+	if d.DashCache == nil {
+		total, err := d.computeTraceCount(ctx, w, args, useRangeIndex)
+		if err != nil {
+			slog.Warn("统计请求日志失败", "error", err)
+			return 0, false
+		}
+		return total, true
+	}
+
 	// Stale-while-revalidate, like the usage chart: an entry that just expired is
 	// still good enough for a "loaded N of M" footer, and re-running the count
 	// while the user waits is exactly the multi-second stall this cache exists to
@@ -263,18 +307,57 @@ func (d Deps) cachedTraceCount(ctx context.Context, w string, args []any, useRan
 						return d.computeTraceCount(rctx, w, args, useRangeIndex)
 					})
 			}
-			return n, nil
+			return n, true
 		}
 	}
 
-	total, err := d.computeTraceCount(ctx, w, args, useRangeIndex)
-	if err != nil {
-		return 0, err
+	// Cold: single-flight the computation in the background and wait only a
+	// short grace period for it.
+	ck := d.DashCache.Key(cacheKey, "", to)
+	if !d.DashCache.BeginRefresh(ck) {
+		// Another request is already computing this exact filter set; do not pile
+		// a duplicate scan on the read pool — this page simply omits the total.
+		return 0, false
 	}
-	// Shorter TTL than the chart: new logs arrive continuously, and the footer
-	// ("loaded N of M") should not lag a whole minute behind them.
-	d.DashCache.SetWithTTL(cacheKey, "", to, total, traceCountTTL)
-	return total, nil
+
+	done := make(chan struct{})
+	var (
+		total int64
+		cerr  error
+	)
+	go func() {
+		defer d.DashCache.EndRefresh(ck)
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("后台统计请求日志失败", "panic", r)
+			}
+		}()
+		rctx, cancel := context.WithTimeout(context.Background(), usageChartQueryTimeout)
+		defer cancel()
+		total, cerr = d.computeTraceCount(rctx, w, args, useRangeIndex)
+		if cerr != nil {
+			slog.Warn("统计请求日志失败", "error", cerr)
+			return
+		}
+		// Shorter TTL than the chart: new logs arrive continuously, and the footer
+		// ("loaded N of M") should not lag a whole minute behind them.
+		d.DashCache.SetWithTTL(cacheKey, "", to, total, traceCountTTL)
+	}()
+
+	timer := time.NewTimer(traceCountWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		if cerr != nil {
+			return 0, false
+		}
+		return total, true
+	case <-timer.C:
+		return 0, false
+	case <-ctx.Done():
+		return 0, false
+	}
 }
 
 // traceCountTTL is how long the "loaded N of M" total stays fresh. It is short
@@ -302,9 +385,23 @@ func (d Deps) computeTraceCount(ctx context.Context, w string, args []any, useRa
 func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 	// GET /admin/api/logs
 	g.GET("/logs", func(c *gin.Context) {
-		ctx := c.Request.Context()
+		// Bound the whole request below the browser's 120s timeout so a slow page
+		// yields an actionable error instead of an aborted connection. Client
+		// disconnects cancel this context immediately as before.
+		ctx, cancel := context.WithTimeout(c.Request.Context(), logListQueryTimeout)
+		defer cancel()
+
 		offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
+		if offset < 0 {
+			offset = 0
+		}
+		if limit <= 0 {
+			limit = 50
+		}
+		if limit > logListMaxLimit {
+			limit = logListMaxLimit
+		}
 		// Java AdminLogController.listLogs:106-110 binds the raw parameters and
 		// only checks isEmpty(); trimming would change which rows match for
 		// whitespace-only values, so the strings are used verbatim.
@@ -368,14 +465,16 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 		// COUNT(DISTINCT trace_id) has to build a temp B-tree over every row in the
 		// window (hundreds of ms per month, seconds without a time filter), and the
 		// front-end re-requests the list for every infinite-scroll page. Cache it per
-		// filter set so only the first request of a window pays for it.
-		total, err := d.cachedTraceCount(ctx, w, args, countUsesRangeIndex(startTime, endTime))
-		if err != nil {
-			slog.Error("统计请求日志失败", "offset", offset, "limit", limit, "error", err)
-			httpx.JSON(c, http.StatusInternalServerError,
-				httpx.NewOrderedMap().Set("error", "查询请求日志失败"))
-			return
-		}
+		// filter set. A cold miss no longer blocks the page: the count is started in
+		// the background and only waited for briefly (see cachedTraceCount).
+		//
+		// Only pin the created_at range index when there is no dimension filter:
+		// with model_name / gateway_api_key_id present the dedicated covering
+		// indexes (v1.60.0) are the cheap path, and pinning would force a table
+		// lookup per row.
+		hasDimensionFilter := modelName != "" || apiKeyName != "" || gwKeyIDStr != ""
+		total, totalKnown := d.cachedTraceCount(ctx, w, args,
+			!hasDimensionFilter && countUsesRangeIndex(startTime, endTime))
 
 		// NOTE: the where clause references columns via the "r." alias — the paging
 		// queries must keep the same alias or the filter silently fails.
@@ -394,7 +493,14 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 		if !ok {
 			// A cancelled request must not pay for the fallback: the client is gone
 			// (the list page aborts its in-flight request when the filter changes).
+			// A server-side deadline gets its own 504 so the user can narrow the
+			// filter instead of seeing a generic failure.
 			if ctx.Err() != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					slog.Error("查询请求日志超时", "offset", offset, "limit", limit)
+					httpx.JSON(c, http.StatusGatewayTimeout, httpx.NewOrderedMap().
+						Set("error", "查询请求日志超时，请缩小时间范围或筛选条件后重试"))
+				}
 				return
 			}
 			traceArgs := make([]any, len(args))
@@ -404,6 +510,11 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 				append(traceArgs, limit, offset)...)
 			if err != nil {
 				slog.Error("分页查询请求日志失败", "offset", offset, "limit", limit, "error", err)
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					httpx.JSON(c, http.StatusGatewayTimeout, httpx.NewOrderedMap().
+						Set("error", "查询请求日志超时，请缩小时间范围或筛选条件后重试"))
+					return
+				}
 				httpx.JSON(c, http.StatusInternalServerError,
 					httpx.NewOrderedMap().Set("error", "查询请求日志失败"))
 				return
@@ -412,7 +523,13 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 			for _, r := range traceRows {
 				traceIDs = append(traceIDs, r.Str("trace_id"))
 			}
-			hasMore = int64(offset+len(traceIDs)) < total
+			if totalKnown {
+				hasMore = int64(offset+len(traceIDs)) < total
+			} else {
+				// Total not known yet (cold count still running): a full page means
+				// there may be more; a short page is definitely the last one.
+				hasMore = limit > 0 && len(traceIDs) == limit
+			}
 		}
 
 		trees := make([]logTree, 0, len(traceIDs))
@@ -423,17 +540,22 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 				traceArgs[i] = id
 			}
 
-			// has_request_data is folded into the detail query instead of being a
-			// separate round trip: it only tests the two payload columns for NULL
-			// (no payload is read into the result set), so the extra expression is
-			// free next to the row fetch and saves one query per page.
+			// No SQL ORDER BY: the per-trace chronological order is established in Go
+			// below (mixed "T"/" " text makes SQL ordering unreliable), so an ORDER BY
+			// here only forced SQLite to sort the IN (...) result set in a temp B-tree.
+			// The detail query is resolved through idx_request_logs_trace_id_created_at.
 			logRows, err := d.Store.QueryReadOnly(ctx,
 				"SELECT "+requestLogListColumns+", "+
 					"(CASE WHEN phase='start' AND (request_headers IS NOT NULL OR request_body IS NOT NULL) THEN 1 ELSE 0 END) AS has_data"+
-					" FROM request_logs WHERE trace_id IN ("+placeholders+") ORDER BY created_at ASC",
+					" FROM request_logs WHERE trace_id IN ("+placeholders+")",
 				traceArgs...)
 			if err != nil {
 				slog.Error("查询请求日志明细失败", "traceCount", len(traceIDs), "error", err)
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					httpx.JSON(c, http.StatusGatewayTimeout, httpx.NewOrderedMap().
+						Set("error", "查询请求日志超时，请缩小时间范围或筛选条件后重试"))
+					return
+				}
 				httpx.JSON(c, http.StatusInternalServerError,
 					httpx.NewOrderedMap().Set("error", "查询请求日志失败"))
 				return
@@ -550,6 +672,7 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 		httpx.OK(c, httpx.NewOrderedMap().
 			Set("data", trees).
 			Set("total", total).
+			Set("totalKnown", totalKnown).
 			Set("offset", offset).
 			Set("limit", limit).
 			Set("hasMore", hasMore))

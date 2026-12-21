@@ -54,6 +54,9 @@ func newLogListTestStore(t *testing.T) *store.Store {
 		// regression TestRecent30QueryUsesEqualityPhaseArms guards against.
 		`CREATE INDEX idx_request_logs_channel_phase_created ON request_logs(channel_name, phase, created_at, id, channel_model_name, prompt_tokens, completion_tokens, total_tokens)`,
 		`CREATE INDEX idx_request_logs_key_phase_created ON request_logs(gateway_api_key_id, phase, created_at, id, channel_model_name, prompt_tokens, completion_tokens, total_tokens)`,
+		// v1.60.0: covering indexes for the list's dimension filters.
+		`CREATE INDEX idx_request_logs_model_created_id_trace ON request_logs(model_name, created_at, id, trace_id, gateway_api_key_id, api_key_name)`,
+		`CREATE INDEX idx_request_logs_key_created_id_trace ON request_logs(gateway_api_key_id, created_at, id, trace_id, model_name, api_key_name)`,
 	} {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatal(err)
@@ -102,8 +105,91 @@ func TestLogListTimeFilterUsesIndex(t *testing.T) {
 	if strings.Contains(plan, "SCAN request_logs") {
 		t.Errorf("log list query falls back to a full table scan; plan = %s", plan)
 	}
-	if !strings.Contains(plan, "idx_request_logs_created_at_phase_trace") {
-		t.Errorf("log list query does not use the created_at index; plan = %s", plan)
+	// v1.60.0 note: the dedicated filter covering indexes also let SQLite answer
+	// an unpinned time-only count via a covering skip-scan (ANY(gateway_api_key_id))
+	// with a created_at range, so either covering index satisfies this guard;
+	// the handler still pins idx_request_logs_created_at_phase_trace for narrow
+	// windows (asserted in TestLogListCountPinsRangeIndexForNarrowWindows).
+	if !strings.Contains(plan, "USING COVERING INDEX idx_request_logs_") ||
+		!strings.Contains(plan, "created_at>? AND created_at<?") {
+		t.Errorf("log list query does not open a created_at range on a covering index; plan = %s", plan)
+	}
+}
+
+// TestLogListFilterQueriesUseCoveringIndexes guards the v1.60.0 covering
+// indexes. Before them, adding modelName / gatewayApiKeyId / apiKeyName to the
+// list query dropped the covering index: SQLite scanned the created_at index
+// and fetched every candidate row from the wide request_logs table (inline
+// request_body) just to test a filter column — measured 10-50x slower on a
+// synthetic month, turning rare filters and deep scrolls into timeouts.
+// These queries must now stay entirely inside a dedicated covering index, and
+// the walk must not need a temp B-tree for ORDER BY created_at DESC, id DESC.
+func TestLogListFilterQueriesUseCoveringIndexes(t *testing.T) {
+	st := newLogListTestStore(t)
+	for m := 1; m <= 12; m++ {
+		for d := 1; d <= 20; d++ {
+			for k := 1; k <= 3; k++ {
+				tid := fmt.Sprintf("t-%02d-%02d-%d", m, d, k)
+				ts := fmt.Sprintf("2026-%02d-%02dT10:00:0%d.000000000", m, d, k)
+				if _, err := st.Exec(context.Background(),
+					`INSERT INTO request_logs (trace_id, phase, status, model_name, gateway_api_key_id, api_key_name, created_at)
+					 VALUES (?,?,?,?,?,?,?)`,
+					tid, "success", "success", fmt.Sprintf("model-%d", k), k, fmt.Sprintf("keyname-%d", k), ts); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	if _, err := st.Exec(context.Background(), "ANALYZE"); err != nil {
+		t.Fatal(err)
+	}
+
+	const windowW = " AND r.created_at >= ? AND r.created_at < ? AND datetime(r.created_at) >= datetime(?) AND datetime(r.created_at) <= datetime(?)"
+	windowArgs := []any{"2026-09-01", "2026-10-01", "2026-09-01T00:00:00.000Z", "2026-09-30T23:59:59.999Z"}
+	cases := []struct {
+		name     string
+		cond     string
+		condArgs []any
+		wantIdx  string // empty = either of the two combined-filter indexes
+	}{
+		{"modelName", " AND r.model_name = ?", []any{"model-1"}, "idx_request_logs_model_created_id_trace"},
+		{"gatewayApiKeyId", " AND r.gateway_api_key_id = ?", []any{2}, "idx_request_logs_key_created_id_trace"},
+		{"modelName+gatewayApiKeyId", " AND r.model_name = ? AND r.gateway_api_key_id = ?", []any{"model-1", 2}, ""},
+	}
+	for _, tc := range cases {
+		args := append(append([]any{}, windowArgs...), tc.condArgs...)
+
+		walkSQL := "SELECT r.trace_id FROM request_logs r WHERE 1=1" + windowW + tc.cond +
+			" ORDER BY r.created_at DESC, r.id DESC LIMIT ?"
+		walkPlan := explainQueryPlan(t, st, walkSQL, append(append([]any{}, args...), 4696)...)
+		if !strings.Contains(walkPlan, "USING COVERING INDEX idx_request_logs_") {
+			t.Errorf("%s walk is not covered by a dedicated index; plan = %s", tc.name, walkPlan)
+		}
+		if strings.Contains(walkPlan, "idx_request_logs_created_at_phase_trace") {
+			t.Errorf("%s walk fell back to the unfiltered range index; plan = %s", tc.name, walkPlan)
+		}
+		if strings.Contains(walkPlan, "TEMP B-TREE") {
+			t.Errorf("%s walk needs a temp B-tree sort; plan = %s", tc.name, walkPlan)
+		}
+
+		countSQL := "SELECT COUNT(DISTINCT r.trace_id) as total FROM request_logs r WHERE 1=1" + windowW + tc.cond
+		countPlan := explainQueryPlan(t, st, countSQL, args...)
+		if !strings.Contains(countPlan, "USING COVERING INDEX idx_request_logs_") {
+			t.Errorf("%s count is not covered by a dedicated index; plan = %s", tc.name, countPlan)
+		}
+		if strings.Contains(countPlan, "USING INDEX idx_request_logs") &&
+			!strings.Contains(countPlan, "USING COVERING INDEX idx_request_logs") {
+			t.Errorf("%s count does a non-covering index scan (table lookups); plan = %s", tc.name, countPlan)
+		}
+
+		if tc.wantIdx != "" {
+			if !strings.Contains(walkPlan, "USING COVERING INDEX "+tc.wantIdx) {
+				t.Errorf("%s walk did not pick %s; plan = %s", tc.name, tc.wantIdx, walkPlan)
+			}
+			if !strings.Contains(countPlan, "USING COVERING INDEX "+tc.wantIdx) {
+				t.Errorf("%s count did not pick %s; plan = %s", tc.name, tc.wantIdx, countPlan)
+			}
+		}
 	}
 }
 

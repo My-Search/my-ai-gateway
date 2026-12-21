@@ -33,7 +33,19 @@ type Deps struct {
 	Metrics   *metrics.Registry
 	Relay     *relay.RelayCore
 	LogSSE    *logsvc.LogSseService
+	// HeavySem bounds how many expensive read-only aggregations (usage chart,
+	// dashboard stats) run at once on the shared read pool. A month-long
+	// aggregation can hold a connection for tens of seconds on a multi-million
+	// row request_logs table; without a cap a few of them starve the log list's
+	// short queries, which then trip the browser timeout. nil = unlimited
+	// (tests that construct Deps directly).
+	HeavySem chan struct{}
 }
+
+// heavyQueryConcurrency is how many slow aggregations may occupy the read pool
+// simultaneously. The rest of the (now 8-connection) pool stays available for
+// the log list, its count and per-trace detail lookups.
+const heavyQueryConcurrency = 2
 
 // App holds registered handlers and background services.
 type App struct {
@@ -41,7 +53,12 @@ type App struct {
 }
 
 // New creates the application.
-func New(d Deps) *App { return &App{deps: d} }
+func New(d Deps) *App {
+	if d.HeavySem == nil {
+		d.HeavySem = make(chan struct{}, heavyQueryConcurrency)
+	}
+	return &App{deps: d}
+}
 
 // Shutdown stops background services (async log writer, schedulers, workers).
 func (a *App) Shutdown() {

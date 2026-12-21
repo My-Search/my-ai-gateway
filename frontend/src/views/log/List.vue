@@ -209,12 +209,19 @@
 
     <div v-if="!loading && !traces.length" class="empty-state">{{ t('log.list.empty') }}</div>
 
-    <div v-if="hasMore" ref="loadMoreTrigger" class="load-more">
+    <div v-if="hasMore && !loading && !reachedTraceCap" ref="loadMoreTrigger" class="load-more">
       <span v-if="loadingMore">{{ t('common.loading') }}</span>
+      <template v-else-if="loadMoreError">
+        <span class="load-more-error">{{ t('log.list.loadMoreFailed') }}</span>
+        <button class="btn btn-sm btn-ghost load-more-retry" @click="retryLoadMore">{{ t('log.list.loadMoreRetry') }}</button>
+      </template>
       <span v-else>{{ t('log.list.loadMore') }}</span>
     </div>
+    <div v-else-if="reachedTraceCap" class="load-more load-more-cap">
+      {{ t('log.list.traceCapReached', { max: String(MAX_TRACES) }) }}
+    </div>
     <div v-if="!hasMore && traces.length > 0" class="load-more">
-      {{ t('log.list.loadedAll').replace('{total}', total) }}
+      {{ totalKnown && total > 0 ? t('log.list.loadedAll', { total }) : t('log.list.loadedAllPlain') }}
     </div>
   </div>
   </div>
@@ -292,8 +299,40 @@ const traces = shallowRef<LogTrace[]>([])
 const expandedTraces = ref(new Set<string>())
 const loading = ref(false)
 const loadingMore = ref(false)
+const loadMoreError = ref(false)
 const sseConnected = ref(false)
 const sseReconnecting = ref(false)
+
+/**
+ * 列表最多保留的 trace 数（无限滚动 + SSE 实时推送共用同一上限）。
+ * 数据量大等于流量高：页面长时间打开时 SSE 会持续把新 trace 插到顶部，
+ * 若不封顶 traces 会累积到几千上万条，每 80ms 一批的全量 sort + v-memo
+ * diff 越来越慢；后端越往下翻也越慢。到顶后新日志顶替最旧的、停止继续
+ * 翻页，并提示用筛选缩小范围。
+ */
+const MAX_TRACES = 2000
+
+/** traceId → trace 的 O(1) 索引，避免每条 SSE 日志对全量列表做 O(n) find */
+const traceIndex = new Map<string, LogTrace>()
+
+/** 整体替换列表并同步索引（loadLogs 用） */
+function setTraceList(list: LogTrace[]) {
+  traces.value = list
+  traceIndex.clear()
+  for (const t of list) traceIndex.set(t.traceId, t)
+}
+
+/** 超出上限时从末尾（最旧）裁剪，并清理所有关联缓存 */
+function trimTracesToCap() {
+  if (traces.value.length <= MAX_TRACES) return
+  for (let i = traces.value.length - 1; i >= MAX_TRACES; i--) {
+    const dropped = traces.value[i]
+    traceIndex.delete(dropped.traceId)
+    groupedTraceLogs.delete(dropped.traceId)
+    expandedTraces.value.delete(dropped.traceId)
+  }
+  traces.value.length = MAX_TRACES
+}
 
 // 图表自动刷新定时器（历史图表不要求实时性，60s 一次即可）
 let chartRefreshTimer: ReturnType<typeof setInterval> | null = null
@@ -307,9 +346,11 @@ function flushSseBuffer() {
   sseFlushTimer = null
   const batch = sseBuffer.splice(0)
   if (batch.length === 0) return
+  let changed = false
   for (const log of batch) {
-    upsertTraceFromSse(log)
+    if (upsertTraceFromSse(log)) changed = true
   }
+  if (!changed) return
   // 整批只排一次序、只触发一次渲染（原先在 recalcTrace 内每更新一个 trace
   // 就对全量数组 sort 一次，一批 M 个 trace 就是 M 次 O(n log n)）
   sortTracesByTime()
@@ -644,8 +685,12 @@ const offset = ref(0)
 const limit = 50
 const hasMore = ref(true)
 const total = ref(0)
+/** 服务端是否已给出精确总数；冷计数在后台进行时首屏可能暂缺 total */
+const totalKnown = ref(true)
 const loadMoreTrigger = ref<HTMLElement | null>(null)
 let observer: IntersectionObserver | null = null
+/** 达到前端保留上限：停止继续翻页，提示用筛选缩小范围 */
+const reachedTraceCap = computed(() => hasMore.value && traces.value.length >= MAX_TRACES)
 
 const { visible, title, message, type, confirmClass, open, onConfirm } = useDialog()
 
@@ -660,7 +705,7 @@ const requestDataLoading = ref(false)
 
 /** 打开原始请求查看对话框（通过 API 按需加载原始请求数据） */
 async function openRequestView(traceId: string) {
-  const trace = traces.value.find(t => t.traceId === traceId)
+  const trace = traceIndex.get(traceId)
   if (!trace) return
   const startLog = trace.logs.find(l => l.phase === 'start')
   if (!startLog) {
@@ -840,12 +885,38 @@ function insertLogSorted(logs: RequestLog[], log: RequestLog) {
   logs.splice(lo, 0, log)
 }
 
-/** 将 SSE 推送的单条日志合并到 traces 列表中（原地修改，由 flushSseBuffer 统一触发渲染） */
-function upsertTraceFromSse(log: RequestLog) {
-  let trace = traces.value.find(t => t.traceId === log.traceId)
+/**
+ * SSE 日志是否属于当前筛选视图（月份区间 + 入口模型 + 网关 Key）。
+ * 日志列表与图表共用筛选器；此前 SSE 推送不校验筛选，会把其他模型/别的
+ * 月份的日志混进当前列表，既造成数据错位又让列表无限膨胀。
+ * 元数据缺失的行（如终态行)只在字段存在时校验，宁可宽一点也不要漏掉
+ * 匹配 trace 的后续行——已存在 trace 的更新不经过此函数。
+ */
+function sseLogInCurrentView(log: RequestLog): boolean {
+  const filters = getCurrentFilters()
+  if (filters.modelName && log.modelName && log.modelName !== filters.modelName) return false
+  if (filters.gatewayApiKeyId != null && log.gatewayApiKeyId != null && log.gatewayApiKeyId !== filters.gatewayApiKeyId) return false
+  if (filters.startTime || filters.endTime) {
+    const ts = new Date(log.createdAt).getTime()
+    if (Number.isNaN(ts)) return false
+    if (filters.startTime && ts < new Date(filters.startTime).getTime()) return false
+    if (filters.endTime && ts > new Date(filters.endTime).getTime()) return false
+  }
+  return true
+}
+
+/**
+ * 将 SSE 推送的单条日志合并到 traces 列表中（原地修改，由 flushSseBuffer 统一触发渲染）。
+ * @returns 是否有内容变化（需要排序/重渲染）；被筛选丢弃或重复的日志返回 false
+ */
+function upsertTraceFromSse(log: RequestLog): boolean {
+  // 收到任何数据都说明连接活跃，清除重连状态（即使日志被当前筛选过滤掉）
+  sseConnected.value = true
+  sseReconnecting.value = false
+  let trace = traceIndex.get(log.traceId)
   if (trace) {
     // 防止已存在（SSE 重连后可能重复收到）
-    if (trace.logs.some(l => l.id === log.id)) return
+    if (trace.logs.some(l => l.id === log.id)) return false
     const wasInProgress = isTraceInProgress(trace)
     insertLogSorted(trace.logs, log)
     recalcTrace(trace)
@@ -857,6 +928,8 @@ function upsertTraceFromSse(log: RequestLog) {
       expandedTraces.value.add(trace.traceId)
     }
   } else {
+    // 新 trace 不属于当前筛选视图 → 直接丢弃，不污染列表
+    if (!sseLogInCurrentView(log)) return false
     trace = {
       traceId: log.traceId,
       logs: [log],
@@ -870,12 +943,13 @@ function upsertTraceFromSse(log: RequestLog) {
     }
     recalcTrace(trace)
     traces.value.unshift(trace)
+    traceIndex.set(trace.traceId, trace)
     // 新推送的 trace 必然是进行中的，默认展开
     expandedTraces.value.add(trace.traceId)
+    // 列表到顶后新日志顶替最旧的，保持 DOM 规模有界
+    trimTracesToCap()
   }
-  // 收到数据说明连接活跃，清除重连状态
-  sseConnected.value = true
-  sseReconnecting.value = false
+  return true
 }
 
 /** 重新计算 trace 的统计摘要 */
@@ -1084,22 +1158,27 @@ async function loadLogs() {
   const controller = new AbortController()
   logsAbort = controller
   loading.value = true
+  loadMoreError.value = false
   offset.value = 0
   hasMore.value = true
   try {
     const filters = getCurrentFilters()
     const res = await logApi.list(0, limit, filters, controller.signal)
     if (seq !== logsRequestSeq) return
-    traces.value = res.data.data
+    const list = res.data.data
+    for (const t of list) {
+      hydrateTrace(t)
+    }
+    setTraceList(list)
     total.value = res.data.total
+    totalKnown.value = res.data.totalKnown !== false
     hasMore.value = res.data.hasMore
-    offset.value = res.data.data.length
-    // 初始加载时，进行中的 trace 默认展开；并预计算分组与展示文本
-    for (const t of traces.value) {
+    offset.value = list.length
+    // 初始加载时，进行中的 trace 默认展开
+    for (const t of list) {
       if (isTraceInProgress(t)) {
         expandedTraces.value.add(t.traceId)
       }
-      hydrateTrace(t)
     }
   } catch (e: any) {
     // 主动取消不是错误，也不该弹窗
@@ -1111,33 +1190,48 @@ async function loadLogs() {
 }
 
 async function loadMoreLogs() {
-  if (loadingMore.value || !hasMore.value) return
+  if (loading.value || loadingMore.value || !hasMore.value) return
+  // 达到前端保留上限后不再翻页（后端深翻页成本线性增长，DOM 也会失控）
+  if (traces.value.length >= MAX_TRACES) return
   // 记录发起时的筛选序号：翻月/换筛选期间旧分页请求的结果必须丢弃，
   // 否则会把上一筛选的下一页数据追加到新列表里。
   const seq = logsRequestSeq
   loadingMore.value = true
+  loadMoreError.value = false
   try {
     const filters = getCurrentFilters()
     const res = await logApi.list(offset.value, limit, filters)
     if (seq !== logsRequestSeq) return
     const newTraces = res.data.data
-    // 避免重复添加（SSE 可能已提前插入相同 trace）
-    const existingIds = new Set(traces.value.map(t => t.traceId))
-    const uniqueNewTraces = newTraces.filter(t => !existingIds.has(t.traceId))
-    // shallowRef 原地 push 不会自动触发渲染，需手动 triggerRef
-    traces.value.push(...uniqueNewTraces)
+    // 避免重复添加（SSE 可能已提前插入相同 trace）：走 O(1) 索引，不再全量建 Set
+    const uniqueNewTraces = newTraces.filter(t => !traceIndex.has(t.traceId))
     for (const t of uniqueNewTraces) {
+      traceIndex.set(t.traceId, t)
       hydrateTrace(t)
     }
+    // shallowRef 原地 push 不会自动触发渲染，需手动 triggerRef
+    traces.value.push(...uniqueNewTraces)
+    trimTracesToCap()
     triggerRef(traces)
     hasMore.value = res.data.hasMore
+    total.value = res.data.total
+    totalKnown.value = res.data.totalKnown !== false
     // offset 按 backend 返回总数递增（与后端分页语义对齐）
     offset.value += newTraces.length
   } catch (e) {
+    // 分页失败不再静默：记录失败态，页面显示重试入口（原先只 console.warn，
+    // 无限滚动会停在「滚动加载更多」却永远不再发起请求）
     console.warn('Failed to load more logs:', e)
+    if (seq === logsRequestSeq) loadMoreError.value = true
   } finally {
     loadingMore.value = false
   }
+}
+
+/** 加载更多失败后的手动重试 */
+function retryLoadMore() {
+  loadMoreError.value = false
+  loadMoreLogs()
 }
 
 /**

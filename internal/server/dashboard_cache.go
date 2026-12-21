@@ -41,8 +41,8 @@ type dashCache struct {
 }
 
 type dashCacheEntry struct {
-	data      any
-	expiresAt time.Time
+	data       any
+	expiresAt  time.Time
 	staleUntil time.Time
 }
 
@@ -210,6 +210,23 @@ func (dc *dashCache) Invalidate() {
 // is not cancelled when the browser goes away.
 func (d Deps) serveCached(c *gin.Context, ctx context.Context, key, from, to string,
 	ttl time.Duration, errMsg string, compute func(context.Context) (any, error)) {
+	// Every cached aggregation goes through the heavy-query gate so background
+	// revalidations and cold loads cannot occupy the whole read pool. Callers
+	// keep their own ctx deadlines: a request that gives up while queued simply
+	// stops waiting, and its background refresh (if it owned the slot) carries
+	// its own detached timeout.
+	if d.HeavySem != nil {
+		inner := compute
+		compute = func(qctx context.Context) (any, error) {
+			select {
+			case d.HeavySem <- struct{}{}:
+				defer func() { <-d.HeavySem }()
+			case <-qctx.Done():
+				return nil, qctx.Err()
+			}
+			return inner(qctx)
+		}
+	}
 	if d.DashCache == nil {
 		out, err := compute(ctx)
 		if err != nil {

@@ -62,9 +62,12 @@ func OpenReadOnly(path string) *sql.DB {
 	if err != nil {
 		return nil
 	}
-	// 只读池使用较少的连接，因为它们是辅助的
-	conn.SetMaxOpenConns(4)
-	conn.SetMaxIdleConns(2)
+	// 只读池同时承载日志列表、仪表盘与用量图表查询。此前只有 4 条连接，
+	// 一次月度图表聚合就能连续占用几十秒，几条并发重查询就把池子占满，
+	// 列表的毫秒级查询只能在 database/sql 里排队直到浏览器超时。
+	// 加到 8 条给短查询留出余量；重聚合本身另由 server 层的信号量限流。
+	conn.SetMaxOpenConns(8)
+	conn.SetMaxIdleConns(4)
 	return conn
 }
 

@@ -1006,3 +1006,34 @@ CREATE TABLE IF NOT EXISTS model_entry_rels (
 CREATE INDEX IF NOT EXISTS idx_model_entry_rels_model_id ON model_entry_rels(model_id);
 CREATE INDEX IF NOT EXISTS idx_model_entry_rels_source_model_id ON model_entry_rels(source_model_id);
 
+-- ========================================
+-- VERSION:v1.60.0
+-- 请求日志列表「按模型 / API Key 筛选」时的覆盖索引。
+--
+-- 背景：日志列表的快速分页（StreamWalk）与 COUNT(DISTINCT trace_id) 只 SELECT
+--   trace_id，无筛选时走 idx_request_logs_created_at_phase_trace 覆盖索引，
+--   不回表。一旦图表筛选器把 modelName / gatewayApiKeyId 带进列表查询，
+--   该索引里没有这些筛选列，SQLite 只能逐行回主表取列再过滤。
+--   request_logs 内联 request_headers / request_body，主表行极宽（实测 54 万行
+--   即 1.4GB），随机回表比纯索引扫描慢 10~50 倍；筛选越稀有、翻得越深越慢，
+--   最终撞上前端 30s 超时表现为「加载失败」。
+--
+-- 索引列顺序 (筛选列, created_at, id, trace_id, 其余筛选列...)：
+--   - 筛选列等值 + created_at 范围定位，索引直接覆盖 WHERE，不回表；
+--   - id 紧跟在 created_at 之后，ORDER BY created_at DESC, id DESC 可按索引
+--     反向扫描，不再需要临时 B 树排序；
+--   - trace_id 与其余筛选列都在索引内，单筛选与组合筛选都全程覆盖
+--     （组合时由规划器选更 selective 的那棵索引，另一条件从索引列求值）。
+--
+-- 代价：新增 2 棵 B 树，每行约 100 字节（含 trace_id 文本），写入放大与
+--   磁盘占用随之增加；换来带筛选的日志列表/计数从秒级~分钟级回到毫秒级。
+--   apiKeyName（旧版兼容字段）不单独建索引，仅作为尾列被覆盖。
+-- ========================================
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_model_created_id_trace
+    ON request_logs(model_name, created_at, id, trace_id, gateway_api_key_id, api_key_name);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_key_created_id_trace
+    ON request_logs(gateway_api_key_id, created_at, id, trace_id, model_name, api_key_name);
+
+ANALYZE;
