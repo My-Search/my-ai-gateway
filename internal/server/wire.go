@@ -556,34 +556,39 @@ func runLogCleanup(ctx context.Context, st *store.Store, cfgSvc *service.ConfigS
 		slog.Info("清理原始请求数据", "normalTtlHours", ttlHours, "retryFailTtlHours", retryFailTTL, "rows", n1+n2)
 	}
 
-	// Return the pages the deletes just freed to the OS. On a database that has
-	// not been switched to auto_vacuum=INCREMENTAL this is a harmless no-op; once
-	// it has, it keeps the file from growing unbounded between restarts.
-	if err := db.IncrementalVacuum(st.DB); err != nil {
-		slog.Warn("增量回收空闲页失败", "error", err)
-	}
+	// The following maintenance steps are SQLite file-level housekeeping
+	// (incremental auto-vacuum, WAL truncation, PRAGMA optimize); MySQL handles
+	// space reclamation and planner statistics on its own.
+	if st.IsSQLite() {
+		// Return the pages the deletes just freed to the OS. On a database that has
+		// not been switched to auto_vacuum=INCREMENTAL this is a harmless no-op; once
+		// it has, it keeps the file from growing unbounded between restarts.
+		if err := db.IncrementalVacuum(st.DB); err != nil {
+			slog.Warn("增量回收空闲页失败", "error", err)
+		}
 
-	// Keep the WAL from growing without bound between checkpoints. The default
-	// autocheckpoint (1000 pages) already bounds it, but a long-running writer
-	// plus readers that never close their snapshot can still leave the WAL large
-	// for a long time; a hard cap here means the file returns to a small size
-	// after every cleanup cycle no matter what. Truncate is non-blocking for
-	// readers, so it never turns a read into a wait.
-	if _, err := st.Exec(ctx, "PRAGMA journal_size_limit = 16777216"); err != nil {
-		slog.Debug("设置 WAL 大小上限失败", "error", err)
-	}
-	if _, err := st.Exec(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		slog.Debug("WAL checkpoint 失败", "error", err)
-	}
+		// Keep the WAL from growing without bound between checkpoints. The default
+		// autocheckpoint (1000 pages) already bounds it, but a long-running writer
+		// plus readers that never close their snapshot can still leave the WAL large
+		// for a long time; a hard cap here means the file returns to a small size
+		// after every cleanup cycle no matter what. Truncate is non-blocking for
+		// readers, so it never turns a read into a wait.
+		if _, err := st.Exec(ctx, "PRAGMA journal_size_limit = 16777216"); err != nil {
+			slog.Debug("设置 WAL 大小上限失败", "error", err)
+		}
+		if _, err := st.Exec(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			slog.Debug("WAL checkpoint 失败", "error", err)
+		}
 
-	// Refresh the planner statistics the DML above just invalidated. Without this
-	// the stats stay at whatever shape the data had when ANALYZE last ran (the
-	// last migration block), so a table that shrank by a third still gets costed
-	// at its old row count and the planner can pick a full scan where a range
-	// scan is now right. PRAGMA optimize only re-runs the pieces SQLite considers
-	// stale, so it is a few milliseconds when nothing changed.
-	if _, err := st.Exec(ctx, "PRAGMA optimize"); err != nil {
-		slog.Debug("刷新查询规划器统计失败", "error", err)
+		// Refresh the planner statistics the DML above just invalidated. Without this
+		// the stats stay at whatever shape the data had when ANALYZE last ran (the
+		// last migration block), so a table that shrank by a third still gets costed
+		// at its old row count and the planner can pick a full scan where a range
+		// scan is now right. PRAGMA optimize only re-runs the pieces SQLite considers
+		// stale, so it is a few milliseconds when nothing changed.
+		if _, err := st.Exec(ctx, "PRAGMA optimize"); err != nil {
+			slog.Debug("刷新查询规划器统计失败", "error", err)
+		}
 	}
 }
 

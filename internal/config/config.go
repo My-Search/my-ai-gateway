@@ -31,16 +31,36 @@ const (
 	ApplicationName = "my-ai-gateway"
 )
 
+// Database drivers accepted by MAG_DB_DRIVER. SQLite stays the default so an
+// unconfigured deployment behaves exactly as before.
+const (
+	DBDriverSQLite = "sqlite"
+	DBDriverMySQL  = "mysql"
+)
+
 // Config is the fully resolved runtime configuration.
 type Config struct {
 	Port          int
+	DBDriver      string // "sqlite" (default) or "mysql"
 	DBPath        string
 	JWTSecret     string
 	JWTExpiration int64 // milliseconds
 	ActuatorToken string
 	UploadDir     string
 	StaticDir     string
+
+	// MySQL settings, only used when DBDriver == "mysql". MySQLDSN, when set,
+	// takes precedence over the discrete host/port/user/password/database fields.
+	MySQLDSN      string
+	MySQLHost     string
+	MySQLPort     string
+	MySQLUser     string
+	MySQLPassword string
+	MySQLDatabase string
 }
+
+// IsMySQL reports whether the MySQL backend is selected.
+func (c *Config) IsMySQL() bool { return c.DBDriver == DBDriverMySQL }
 
 // Load reads configuration from the environment, falling back to the same
 // defaults the Java build used. Environment variable names are preserved
@@ -48,10 +68,40 @@ type Config struct {
 func Load() *Config {
 	c := &Config{
 		Port:          DefaultPort,
+		DBDriver:      DBDriverSQLite,
 		DBPath:        DefaultDBPath,
 		JWTSecret:     "",
 		JWTExpiration: DefaultJWTExpirationMs,
 		UploadDir:     "data/uploads",
+		MySQLHost:     "127.0.0.1",
+		MySQLPort:     "3306",
+		MySQLUser:     "root",
+		MySQLDatabase: "my_ai_gateway",
+	}
+
+	// Database driver: unset or "sqlite" keeps the SQLite file backend; "mysql"
+	// (or "mariadb") switches to MySQL using MAG_MYSQL_DSN or MAG_MYSQL_* fields.
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("MAG_DB_DRIVER"))); v != "" {
+		switch v {
+		case "mariadb":
+			c.DBDriver = DBDriverMySQL
+		default:
+			c.DBDriver = v
+		}
+	}
+	c.MySQLDSN = strings.TrimSpace(os.Getenv("MAG_MYSQL_DSN"))
+	if v := strings.TrimSpace(os.Getenv("MAG_MYSQL_HOST")); v != "" {
+		c.MySQLHost = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MAG_MYSQL_PORT")); v != "" {
+		c.MySQLPort = v
+	}
+	if v := strings.TrimSpace(os.Getenv("MAG_MYSQL_USER")); v != "" {
+		c.MySQLUser = v
+	}
+	c.MySQLPassword = os.Getenv("MAG_MYSQL_PASSWORD")
+	if v := strings.TrimSpace(os.Getenv("MAG_MYSQL_DATABASE")); v != "" {
+		c.MySQLDatabase = v
 	}
 
 	// Port: MAG_PORT is preferred; SPRING-style SERVER_PORT also honoured so an

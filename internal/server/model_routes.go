@@ -122,15 +122,22 @@ func registerModelRoutes(g *gin.RouterGroup, d Deps) {
 			for _, mn := range modelNames {
 				trends[mn] = make([]int64, 144)
 			}
-			trendRaw, _ := d.Store.QueryReadOnlyHeavy(ctx,
-				`SELECT model_name,
+			trendSQL := `SELECT model_name,
 				         printf('%02d:%02d',
 				           CAST(STRFTIME('%H', started_at / 1000, 'unixepoch', '+8 hours') AS INTEGER),
 				           (CAST(STRFTIME('%M', started_at / 1000, 'unixepoch', '+8 hours') AS INTEGER) / 10) * 10) bucket,
 				         COUNT(*) as cnt
 				  FROM request_traces WHERE started_at >= ? AND model_name != ''
-				  GROUP BY model_name, bucket`,
-				since.UnixMilli())
+				  GROUP BY model_name, bucket`
+			if d.Store.IsMySQL() {
+				// 会话时区由连接参数固定为 UTC（见 db.OpenMySQL），+28800 秒得到北京时间。
+				trendSQL = `SELECT model_name,
+				         DATE_FORMAT(FROM_UNIXTIME(FLOOR((started_at / 1000 + 28800) / 600) * 600), '%H:%i') AS bucket,
+				         COUNT(*) AS cnt
+				  FROM request_traces WHERE started_at >= ? AND model_name != ''
+				  GROUP BY model_name, bucket`
+			}
+			trendRaw, _ := d.Store.QueryReadOnlyHeavy(ctx, trendSQL, since.UnixMilli())
 			bucketIdx := make(map[string]int)
 			for i, b := range buckets {
 				bucketIdx[b] = i

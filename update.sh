@@ -50,13 +50,20 @@ fi
 
 echo "使用命令：${COMPOSE_CMD}"
 
+# 使用 MySQL 时自动启用内置 mysql 服务（未设置或 sqlite 时保持默认）
+COMPOSE_PROFILE_ARGS=""
+if [ -f ".env.compose" ] && grep -Eq '^[[:space:]]*MAG_DB_DRIVER[[:space:]]*=[[:space:]]*["'"'"']?(mysql|mariadb)["'"'"']?[[:space:]]*$' ".env.compose"; then
+  COMPOSE_PROFILE_ARGS="--profile mysql"
+  echo "检测到 MAG_DB_DRIVER=mysql，将同时启动内置 MySQL 服务"
+fi
+
 echo ""
 echo "6. 重新构建镜像..."
-${COMPOSE_CMD} build --no-cache
+${COMPOSE_CMD} ${COMPOSE_PROFILE_ARGS} build --no-cache
 
 echo ""
 echo "7. 停止旧容器..."
-${COMPOSE_CMD} down --remove-orphans
+${COMPOSE_CMD} ${COMPOSE_PROFILE_ARGS} down --remove-orphans
 
 # 旧版前端使用固定容器名；Compose 项目标签变化时 down 可能识别不到它。
 if docker container inspect my-ai-frontend >/dev/null 2>&1; then
@@ -66,11 +73,11 @@ fi
 
 echo ""
 echo "8. 启动新容器..."
-${COMPOSE_CMD} up -d
+${COMPOSE_CMD} ${COMPOSE_PROFILE_ARGS} up -d
 
 echo ""
 echo "9. 查看容器状态..."
-${COMPOSE_CMD} ps
+${COMPOSE_CMD} ${COMPOSE_PROFILE_ARGS} ps
 
 echo ""
 echo "======================================"

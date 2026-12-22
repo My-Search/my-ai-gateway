@@ -474,8 +474,8 @@ func ReplaceAPIModels(ctx context.Context, st *store.Store, chID int64, newModel
 			if oldName == "" || !ok {
 				continue
 			}
-			_, _ = tx.ExecContext(ctx,
-				"INSERT OR IGNORE INTO model_channel_rels (model_id, channel_model_id, weight, reasoning_effort, sort_order, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			_, _ = tx.ExecContext(ctx, st.Translate(
+				"INSERT OR IGNORE INTO model_channel_rels (model_id, channel_model_id, weight, reasoning_effort, sort_order, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"),
 				r.I64("model_id", 0), newID, r.Int("weight", 1), r.StrPtr("reasoning_effort"), r.Int("sort_order", 0), r.Int("enabled", 1), now)
 		}
 		for _, r := range memberRows {
@@ -484,8 +484,8 @@ func ReplaceAPIModels(ctx context.Context, st *store.Store, chID int64, newModel
 			if oldName == "" || !ok {
 				continue
 			}
-			_, _ = tx.ExecContext(ctx,
-				"INSERT OR IGNORE INTO model_group_members (group_id, channel_model_id, weight, reasoning_effort, sort_order, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			_, _ = tx.ExecContext(ctx, st.Translate(
+				"INSERT OR IGNORE INTO model_group_members (group_id, channel_model_id, weight, reasoning_effort, sort_order, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"),
 				r.I64("group_id", 0), newID, r.Int("weight", 1), r.StrPtr("reasoning_effort"), r.Int("sort_order", 0), r.Int("enabled", 1), now)
 		}
 		return nil

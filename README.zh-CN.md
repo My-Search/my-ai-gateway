@@ -30,7 +30,7 @@
 | 层 | 技术 |
 |---|---|
 | 后端 | Java 17、Spring Boot 3.2、MyBatis-Plus 3.5 |
-| 数据库 | SQLite（零配置，文件级存储，支持 WAL 模式） |
+| 数据库 | SQLite（默认，零配置，文件级存储，支持 WAL 模式）/ MySQL 8+（可选，通过环境变量启用） |
 | 前端 | Vue 3、Vite 5、Pinia、TypeScript、Vue Router 4 |
 | 部署 | Docker Compose（Go 后端统一入口） |
 
@@ -87,7 +87,7 @@ my-ai-api/
 │   │   ├── types/                    # TypeScript 类型定义
 │   │   └── utils/                    # 工具函数
 │   └── Dockerfile                    # 旧版独立前端容器构建（Compose 已不再使用）
-├── data/                             # SQLite 数据文件（运行时自动创建）
+├── data/                             # SQLite 数据文件（运行时自动创建；MySQL 数据在 data/mysql）
 ├── .agents/                          # Agent 工作区
 ├── pom.xml                           # Maven 项目配置
 ├── Dockerfile                        # 前后端一体化镜像（多阶段构建）
@@ -196,6 +196,47 @@ docker compose down
 
 SQLite 数据库文件挂载在 `./data/gateway.db`，容器重建不会丢失数据。
 
+### 使用 MySQL（可选）
+
+默认无需任何数据库配置，继续使用 SQLite。需要 MySQL 8+（或兼容的 MariaDB）时：
+
+1. 在 `.env.compose` 中配置（分项或完整 DSN 二选一）：
+
+   ```dotenv
+   MAG_DB_DRIVER=mysql
+   MAG_MYSQL_HOST=mysql
+   MAG_MYSQL_PORT=3306
+   MAG_MYSQL_USER=myai
+   MAG_MYSQL_PASSWORD=change-me
+   MAG_MYSQL_DATABASE=my_ai_gateway
+   # 或者直接指定完整 DSN（优先级更高）：
+   # MAG_MYSQL_DSN=myai:change-me@tcp(mysql:3306)/my_ai_gateway
+   ```
+
+2. 使用内置 MySQL 容器时，同时配置初始化变量（与上方账号密码保持一致）：
+
+   ```dotenv
+   MYSQL_ROOT_PASSWORD=change-me-root
+   MYSQL_DATABASE=my_ai_gateway
+   MYSQL_USER=myai
+   MYSQL_PASSWORD=change-me
+   ```
+
+3. 启动（内置 MySQL 服务位于 `mysql` profile，默认不随 `docker compose up` 启动）：
+
+   ```bash
+   docker compose --profile mysql up -d --build
+   ```
+
+   `update.sh` 会检测 `MAG_DB_DRIVER=mysql` 并自动附加 `--profile mysql`。
+
+说明：
+
+- 连接外部 MySQL 时只需配置 `MAG_DB_DRIVER=mysql` 与 `MAG_MYSQL_*`，无需启用 `mysql` profile（主机地址不要填 `mysql`）。
+- 首次启动会用 `internal/db/mysql_schema.sql` 与 `mysql_seed.sql` 自动建表并写入幂等种子数据；MySQL 数据持久化在 `./data/mysql`。
+- 已有 SQLite 数据不会自动迁移到 MySQL，需通过管理后台重新配置或自行导出导入。
+- `MAG_MYSQL_DSN` 中若未显式指定，程序会自动补齐 `charset=utf8mb4&collation=utf8mb4_bin`、UTC 时区与严格 `sql_mode`。
+
 ### 数据库维护（磁盘空间自动回收）
 
 SQLite 默认（`auto_vacuum=NONE`）不会把释放的页归还给操作系统。现在网关会在启动时自动把数据库切换为
@@ -272,6 +313,8 @@ curl http://localhost:3990/v1/embeddings \
 
 数据库迁移脚本位于 `src/main/resources/update.sql`，采用版本化增量迁移方式（v1.0.0 ~ v1.27.0）。
 应用启动时 `DatabaseMigrationRunner` 会自动检测并执行未应用的迁移。
+
+使用 MySQL 时不会重放 `update.sql` 的历史增量块，而是由 `internal/db/mysql_schema.sql` 直接创建与 SQLite 迁移后等价的最终表结构，并用 `internal/db/mysql_seed.sql` 幂等写入 `db_schema_version` 与 `admin_config` 种子数据；启动过程可重复执行。
 
 ## 单元测试
 

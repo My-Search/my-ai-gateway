@@ -4,10 +4,13 @@ go 1.23
 
 require (
 	github.com/gin-gonic/gin v1.10.0
+	github.com/go-sql-driver/mysql v1.8.1
 	github.com/golang-jwt/jwt/v5 v5.2.1
 	github.com/prometheus/client_golang v1.20.5
 	modernc.org/sqlite v1.34.1
 )
+
+require filippo.io/edwards25519 v1.1.0 // indirect
 
 require (
 	github.com/beorn7/perks v1.0.1 // indirect

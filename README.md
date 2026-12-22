@@ -30,7 +30,7 @@ A personal unified AI gateway that provides multi-channel aggregation, model rou
 | Layer | Technology |
 |---|---|
 | Backend | Java 17, Spring Boot 3.2, MyBatis-Plus 3.5 |
-| Database | SQLite (zero-config, file-based storage with WAL mode) |
+| Database | SQLite (default, zero-config, file-based with WAL) / MySQL 8+ (optional, enabled via environment variables) |
 | Frontend | Vue 3, Vite 5, Pinia, TypeScript, Vue Router 4 |
 | Deployment | Docker Compose (Go backend as unified entry) |
 
@@ -87,7 +87,7 @@ my-ai-api/
 │   │   ├── types/                    # TypeScript type definitions
 │   │   └── utils/                    # Utility functions
 │   └── Dockerfile                    # Legacy standalone frontend container (not used by Compose)
-├── data/                             # SQLite data file (auto-created at runtime)
+├── data/                             # SQLite data file (auto-created; MySQL data lives in data/mysql)
 ├── .agents/                          # Agent workspace
 ├── pom.xml                           # Maven project configuration
 ├── Dockerfile                        # Combined frontend/backend image (multi-stage)
@@ -197,6 +197,47 @@ docker compose down
 
 The SQLite database file is mounted at `./data/gateway.db`; container rebuilds will not lose data.
 
+### Using MySQL (Optional)
+
+No database configuration is required by default — SQLite keeps working. To use MySQL 8+ (or a compatible MariaDB):
+
+1. Set the following in `.env.compose` (either discrete fields or a full DSN):
+
+   ```dotenv
+   MAG_DB_DRIVER=mysql
+   MAG_MYSQL_HOST=mysql
+   MAG_MYSQL_PORT=3306
+   MAG_MYSQL_USER=myai
+   MAG_MYSQL_PASSWORD=change-me
+   MAG_MYSQL_DATABASE=my_ai_gateway
+   # Or provide a full DSN (takes precedence):
+   # MAG_MYSQL_DSN=myai:change-me@tcp(mysql:3306)/my_ai_gateway
+   ```
+
+2. When using the bundled MySQL container, also set the init variables (matching the credentials above):
+
+   ```dotenv
+   MYSQL_ROOT_PASSWORD=change-me-root
+   MYSQL_DATABASE=my_ai_gateway
+   MYSQL_USER=myai
+   MYSQL_PASSWORD=change-me
+   ```
+
+3. Start with the optional `mysql` profile (not started by a plain `docker compose up`):
+
+   ```bash
+   docker compose --profile mysql up -d --build
+   ```
+
+   `update.sh` detects `MAG_DB_DRIVER=mysql` and adds `--profile mysql` automatically.
+
+Notes:
+
+- For an external MySQL server, set only `MAG_DB_DRIVER=mysql` and `MAG_MYSQL_*`; do not enable the `mysql` profile (and do not use `mysql` as the host).
+- On first start the gateway creates tables from `internal/db/mysql_schema.sql` and idempotently loads seeds from `mysql_seed.sql`. MySQL data persists in `./data/mysql`.
+- Existing SQLite data is not imported into MySQL automatically; reconfigure via the admin console or migrate manually.
+- If omitted from `MAG_MYSQL_DSN`, the gateway appends `charset=utf8mb4&collation=utf8mb4_bin`, UTC time zone and a strict `sql_mode`.
+
 ### Database Maintenance (Disk Space Is Reclaimed Automatically)
 
 SQLite never returns freed pages to the OS unless the database is built in an auto-vacuum mode. The gateway now
@@ -278,6 +319,8 @@ of `GET /v1/models`, mark it as hidden in the admin console.
 
 Migration scripts live in `src/main/resources/update.sql`, using versioned incremental migrations (v1.0.0 ~ v1.27.0).
 On startup, `DatabaseMigrationRunner` automatically detects and applies pending migrations.
+
+With MySQL, the historical `update.sql` blocks are not replayed. Instead `internal/db/mysql_schema.sql` creates the final schema equivalent to SQLite after all migrations, and `internal/db/mysql_seed.sql` idempotently seeds `db_schema_version` and `admin_config`. Startup is repeatable.
 
 ## Unit Tests
 

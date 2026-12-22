@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/my-search/my-ai-gateway/internal/db"
 	"github.com/my-search/my-ai-gateway/internal/jtime"
 	"github.com/my-search/my-ai-gateway/internal/models"
 )
@@ -44,15 +45,40 @@ const heavyQueryConcurrency = 2
 // pool; dashboard and other read-heavy queries should use QueryReadOnly to
 // reduce lock contention with write transactions on the main pool.
 type Store struct {
-	DB     *sql.DB
-	ReadDB *sql.DB
+	DB      *sql.DB
+	ReadDB  *sql.DB
+	Dialect db.Dialect
 
 	// heavySem bounds concurrent heavy aggregations; see heavyQueryConcurrency.
 	heavySem chan struct{}
 }
 
-func New(db *sql.DB, readDB *sql.DB) *Store {
-	return &Store{DB: db, ReadDB: readDB, heavySem: make(chan struct{}, heavyQueryConcurrency)}
+// New creates a SQLite-backed store (the default backend).
+func New(conn *sql.DB, readDB *sql.DB) *Store {
+	return NewWithDialect(db.DialectSQLite, conn, readDB)
+}
+
+// NewWithDialect creates a store bound to a specific SQL dialect. Statements
+// passed to Query/Exec/Insert/StreamReadOnly are written in the SQLite dialect;
+// on MySQL they are translated automatically.
+func NewWithDialect(dialect db.Dialect, conn *sql.DB, readDB *sql.DB) *Store {
+	return &Store{DB: conn, ReadDB: readDB, Dialect: dialect, heavySem: make(chan struct{}, heavyQueryConcurrency)}
+}
+
+// IsMySQL reports whether the store runs on MySQL.
+func (s *Store) IsMySQL() bool { return s.Dialect.IsMySQL() }
+
+// IsSQLite reports whether the store runs on SQLite.
+func (s *Store) IsSQLite() bool { return !s.Dialect.IsMySQL() }
+
+// Translate adapts a SQLite-dialect statement to the store's dialect. Callers
+// executing raw SQL on a *sql.Tx (which bypasses the store helpers) must run
+// the statement through this first.
+func (s *Store) Translate(query string) string {
+	if s.Dialect.IsMySQL() {
+		return db.RewriteForMySQL(query)
+	}
+	return query
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +222,7 @@ func toInt(v any) int {
 // queryOn runs a query on the given DB and returns rows. It is the shared
 // implementation behind Query and QueryReadOnly.
 func (s *Store) queryOn(db *sql.DB, ctx context.Context, query string, args ...any) ([]Row, error) {
+	query = s.Translate(query)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -301,6 +328,7 @@ func (s *Store) QueryHeavy(ctx context.Context, query string, args ...any) ([]Ro
 //
 // fn must not retain the Row: it is reused between calls.
 func (s *Store) StreamReadOnly(ctx context.Context, fn func(Row) bool, query string, args ...any) error {
+	query = s.Translate(query)
 	db := s.DB
 	if s.ReadDB != nil {
 		db = s.ReadDB
@@ -372,7 +400,7 @@ func (s *Store) QueryOneOrZero(ctx context.Context, query string, args ...any) R
 
 // Exec runs a statement, returning rows affected.
 func (s *Store) Exec(ctx context.Context, query string, args ...any) (int64, error) {
-	res, err := s.DB.ExecContext(ctx, query, args...)
+	res, err := s.DB.ExecContext(ctx, s.Translate(query), args...)
 	if err != nil {
 		return 0, err
 	}
@@ -385,7 +413,7 @@ func (s *Store) Exec(ctx context.Context, query string, args ...any) (int64, err
 
 // Insert runs an INSERT and returns the generated row id.
 func (s *Store) Insert(ctx context.Context, query string, args ...any) (int64, error) {
-	res, err := s.DB.ExecContext(ctx, query, args...)
+	res, err := s.DB.ExecContext(ctx, s.Translate(query), args...)
 	if err != nil {
 		return 0, err
 	}

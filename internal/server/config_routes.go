@@ -377,10 +377,14 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 				series[key][idx] += cnt
 			}
 			if !useHourly {
+				from := "request_logs INDEXED BY idx_logs_perf"
+				if d.Store.IsMySQL() {
+					from = "request_logs"
+				}
 				rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
-					`SELECT CAST((created_at - ?) / ? AS INTEGER) AS bucket,
+					`SELECT `+dashBucketSelect(d.Store, "created_at")+` AS bucket,
 					        channel_name, channel_model_name, COUNT(DISTINCT trace_id) AS cnt
-					   FROM request_logs INDEXED BY idx_logs_perf
+					   FROM `+from+`
 					  WHERE phase = 'start' AND created_at >= ? AND created_at < ?
 					    AND channel_model_name != ''
 					  GROUP BY bucket, channel_name, channel_model_name`,
@@ -402,7 +406,7 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 				h0 := floorHour(dr.since.Unix())
 				h1 := ceilHour(dr.until.Unix())
 				rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
-					`SELECT CAST((hour_bucket * 1000 - ?) / ? AS INTEGER) AS bucket,
+					`SELECT `+dashBucketSelect(d.Store, "hour_bucket * 1000")+` AS bucket,
 					        channel_name, channel_model_name, COALESCE(SUM(attempts), 0) AS cnt
 					   FROM channel_stats_hourly
 					  WHERE hour_bucket >= ? AND hour_bucket < ?
@@ -436,7 +440,7 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 		series := make(map[string][]int64)
 		if !useHourly {
 			rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
-				`SELECT CAST((started_at - ?) / ? AS INTEGER) AS bucket, model_name,
+				`SELECT `+dashBucketSelect(d.Store, "started_at")+` AS bucket, model_name,
 				        COUNT(*) AS cnt,
 				        COALESCE(SUM(CASE WHEN phase = 'success' THEN 1 ELSE 0 END), 0) AS succ
 				   FROM request_traces
@@ -466,7 +470,7 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 			h0 := floorHour(dr.since.Unix())
 			h1 := ceilHour(dr.until.Unix())
 			rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
-				`SELECT CAST((hour_bucket * 1000 - ?) / ? AS INTEGER) AS bucket, model_name,
+				`SELECT `+dashBucketSelect(d.Store, "hour_bucket * 1000")+` AS bucket, model_name,
 				        COALESCE(SUM(requests), 0) AS cnt, COALESCE(SUM(success), 0) AS succ
 				   FROM log_stats_hourly
 				  WHERE hour_bucket >= ? AND hour_bucket < ?
@@ -813,7 +817,7 @@ func dashSparklines(ctx context.Context, d Deps, dr dashRange) map[string][]floa
 	var rows []store.Row
 	if span <= 48*time.Hour {
 		rows, _ = d.Store.QueryReadOnlyHeavy(ctx, `
-				SELECT CAST((started_at - ?) / ? AS INTEGER) AS bucket,
+				SELECT `+dashBucketSelect(d.Store, "started_at")+` AS bucket,
 				        COUNT(*) AS requests,
 				        COALESCE(SUM(CASE WHEN phase='success' THEN 1 ELSE 0 END),0) AS success,
 				        COALESCE(SUM(CASE WHEN phase='success' AND first_byte_ms>0 THEN first_byte_ms ELSE 0 END),0) AS ttfb_sum,
@@ -829,7 +833,7 @@ func dashSparklines(ctx context.Context, d Deps, dr dashRange) map[string][]floa
 		h0 := floorHour(dr.since.Unix())
 		h1 := ceilHour(dr.until.Unix())
 		rows, _ = d.Store.QueryReadOnlyHeavy(ctx, `
-				SELECT CAST((hour_bucket * 1000 - ?) / ? AS INTEGER) AS bucket,
+				SELECT `+dashBucketSelect(d.Store, "hour_bucket * 1000")+` AS bucket,
 				        COALESCE(SUM(requests),0) AS requests,
 				        COALESCE(SUM(success),0) AS success,
 				        COALESCE(SUM(ttfb_sum),0) AS ttfb_sum,
@@ -987,4 +991,16 @@ func rankRows(rows []store.Row, withChannel bool) []map[string]any {
 		out = append(out, item)
 	}
 	return out
+}
+
+// dashBucketSelect renders the SELECT expression that maps a millisecond
+// timestamp column to a zero-based dash bucket. SQLite's CAST(... AS INTEGER)
+// truncates toward zero; MySQL's CAST rounds, so MySQL uses FLOOR for identical
+// bucket boundaries. Placeholder order (? for the range start, ? for bucketMs)
+// is the same in both variants.
+func dashBucketSelect(st *store.Store, col string) string {
+	if st.IsMySQL() {
+		return "FLOOR((" + col + " - ?) / ?)"
+	}
+	return "CAST((" + col + " - ?) / ? AS INTEGER)"
 }

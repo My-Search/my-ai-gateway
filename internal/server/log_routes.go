@@ -333,8 +333,10 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 			}
 		}
 		d.DashCache.Invalidate()
-		if err := db.IncrementalVacuum(d.Store.DB); err != nil {
-			slog.Warn("增量回收空闲页失败", "error", err)
+		if d.Store.IsSQLite() {
+			if err := db.IncrementalVacuum(d.Store.DB); err != nil {
+				slog.Warn("增量回收空闲页失败", "error", err)
+			}
 		}
 		httpx.OK(c, httpx.NewOrderedMap().Set("success", true).Set("message", "已清理 30 天前的日志"))
 	})
@@ -421,7 +423,7 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 					   FROM log_stats_daily
 					  WHERE day >= ? AND day < ?
 					    AND (channel_model_name != '' OR attempted > 0)`+w+`
-					  GROUP BY day, 2
+					  GROUP BY day, model_name
 					  ORDER BY day ASC, request_count DESC`, args...)
 			} else {
 				args := append([]any{dayFrom, dayTo}, filterArgs...)

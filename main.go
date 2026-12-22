@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -40,33 +41,71 @@ func main() {
 	cfg.JWTSecret = secret
 	validateSecret(cfg.JWTSecret)
 
-	conn, err := db.Open(cfg.DBPath)
-	if err != nil {
-		slog.Error("打开数据库失败", "error", err)
+	var (
+		conn     *sql.DB
+		readConn *sql.DB
+		dialect  = db.DialectSQLite
+	)
+	switch cfg.DBDriver {
+	case config.DBDriverSQLite:
+		conn, err = db.Open(cfg.DBPath)
+		if err != nil {
+			slog.Error("打开数据库失败", "error", err)
+			os.Exit(1)
+		}
+		defer conn.Close()
+
+		if err := db.Migrate(conn); err != nil {
+			slog.Error("数据库迁移失败", "error", err)
+			os.Exit(1)
+		}
+
+		// Reclaim the space past log cleanups left stranded inside the file and arm
+		// incremental auto-vacuum so future deletions are released automatically.
+		// No-op once the database is already in incremental mode. Runs before the
+		// read-only pool is opened so VACUUM has exclusive access.
+		if err := db.EnsureIncrementalVacuum(conn, cfg.DBPath); err != nil {
+			slog.Error("启用数据库增量回收失败", "error", err)
+			os.Exit(1)
+		}
+
+		readConn = db.OpenReadOnly(cfg.DBPath)
+		if readConn != nil {
+			defer readConn.Close()
+		}
+		slog.Info("数据库已连接", "driver", "sqlite", "path", cfg.DBPath)
+
+	case config.DBDriverMySQL:
+		dialect = db.DialectMySQL
+		opt := db.MySQLOptions{
+			DSN:      cfg.MySQLDSN,
+			Host:     cfg.MySQLHost,
+			Port:     cfg.MySQLPort,
+			User:     cfg.MySQLUser,
+			Password: cfg.MySQLPassword,
+			Database: cfg.MySQLDatabase,
+		}
+		conn, err = db.OpenMySQL(opt)
+		if err != nil {
+			slog.Error("打开 MySQL 数据库失败", "error", err)
+			os.Exit(1)
+		}
+		defer conn.Close()
+
+		if err := db.MigrateMySQL(conn); err != nil {
+			slog.Error("MySQL 数据库初始化失败", "error", err)
+			os.Exit(1)
+		}
+		// MySQL uses one pool for reads and writes: the server side is built for
+		// concurrent connections, so the SQLite WAL read-only pool is unnecessary.
+		slog.Info("数据库已连接", "driver", "mysql", "dsn", db.MySQLDSNForLog(opt))
+
+	default:
+		slog.Error("不支持的数据库驱动", "MAG_DB_DRIVER", cfg.DBDriver, "supported", "sqlite, mysql")
 		os.Exit(1)
 	}
-	defer conn.Close()
 
-	if err := db.Migrate(conn); err != nil {
-		slog.Error("数据库迁移失败", "error", err)
-		os.Exit(1)
-	}
-
-	// Reclaim the space past log cleanups left stranded inside the file and arm
-	// incremental auto-vacuum so future deletions are released automatically.
-	// No-op once the database is already in incremental mode. Runs before the
-	// read-only pool is opened so VACUUM has exclusive access.
-	if err := db.EnsureIncrementalVacuum(conn, cfg.DBPath); err != nil {
-		slog.Error("启用数据库增量回收失败", "error", err)
-		os.Exit(1)
-	}
-
-	readConn := db.OpenReadOnly(cfg.DBPath)
-	if readConn != nil {
-		defer readConn.Close()
-	}
-
-	st := store.New(conn, readConn)
+	st := store.NewWithDialect(dialect, conn, readConn)
 
 	// 动态小组成员物化：启动时兜底同步一次（渠道模型变更路径上也会增量触发）。
 	if n, err := groups.SyncAll(context.Background(), st); err != nil {
@@ -140,7 +179,14 @@ func main() {
 	}
 
 	go func() {
-		slog.Info("My AI Gateway 启动", "port", cfg.Port, "db", cfg.DBPath)
+		dbInfo := cfg.DBPath
+	if cfg.IsMySQL() {
+		dbInfo = db.MySQLDSNForLog(db.MySQLOptions{
+			DSN: cfg.MySQLDSN, Host: cfg.MySQLHost, Port: cfg.MySQLPort,
+			User: cfg.MySQLUser, Password: cfg.MySQLPassword, Database: cfg.MySQLDatabase,
+		})
+	}
+	slog.Info("My AI Gateway 启动", "port", cfg.Port, "dbDriver", cfg.DBDriver, "db", dbInfo)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("HTTP 服务异常", "error", err)
 			os.Exit(1)
