@@ -9,8 +9,8 @@ services:
     env_file:
       - .env.compose
     environment:
-      # 数据库驱动默认 sqlite；在 .env.compose 中设置 MAG_DB_DRIVER=mysql 即可切换
-      # MySQL（其余 MAG_MYSQL_* 变量同样由 env_file 传入，不在此处覆盖）
+      # 数据库驱动默认 sqlite；在 .env.compose 中配置 MAG_DB_DRIVER=mysql
+      # 与已有 MySQL 的 MAG_MYSQL_* 连接信息即可切换（compose 不额外启动 MySQL 容器）
       # SQLite 文件路径（仅 sqlite 驱动生效，MySQL 模式下忽略）
       MAG_DB_PATH: /app/data/gateway.db
       # Vue 构建产物由后端直接托管；镜像内已设置同样的默认值
@@ -28,36 +28,9 @@ services:
     mem_limit: 640m
     volumes:
       - ./data:/app/data
-    depends_on:
-      mysql:
-        condition: service_healthy
-        # mysql 服务属于可选 profile：未启用时不影响默认的 SQLite 启动
-        required: false
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:1399/actuator/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 10s
-
-  # 可选 MySQL 服务：仅在启用 mysql profile 时启动
-  #   1) 在 .env.compose 中配置 MAG_DB_DRIVER=mysql、MAG_MYSQL_* 以及 MYSQL_*（见 .env.compose.example）
-  #   2) docker compose --profile mysql up -d --build
-  mysql:
-    image: mysql:8.4
-    container_name: my-ai-mysql
-    profiles: ["mysql"]
-    restart: unless-stopped
-    command:
-      - --character-set-server=utf8mb4
-      - --collation-server=utf8mb4_bin
-    env_file:
-      - .env.compose
-    volumes:
-      - ./data/mysql:/var/lib/mysql
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 20s
