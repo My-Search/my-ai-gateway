@@ -3,7 +3,7 @@ import http from './index'
 export interface SystemConfig {
   log_retention_days: string
   log_cleanup_enabled: string
-  /** 路由过程（候选路由到/跳过/重试）保留时长：留空或 0 = 跟随日志保留天数 */
+  /** 路由过程（候选路由到/跳过/重试）保留时长：留空 = 跟随原始请求数据保留时长同步清理，0 = 跟随日志保留天数 */
   route_process_ttl_hours: string
   request_body_ttl_hours: string
   retry_fail_ttl_hours: string

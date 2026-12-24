@@ -89,8 +89,8 @@ func (c *ConfigService) GetValue(ctx context.Context, key, def string) string {
 	if v == "" && def != "" {
 		// Matches the Java behaviour of substituting defaults when the stored
 		// value is missing; an empty string is a legitimate stored value only
-		// for the TTL keys that treat empty as "follow log retention" and have
-		// an empty default anyway.
+		// for the TTL keys that treat empty as "follow" another TTL / raw data
+		// retention and have an empty default anyway.
 		if key == KeyRetryFailTTLHours || key == KeyRouteProcessTTLHours {
 			return ""
 		}

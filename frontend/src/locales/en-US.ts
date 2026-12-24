@@ -698,8 +698,8 @@ export default {
   'systemConfig.retentionDaysHint': 'Logs older than this will be auto-cleaned (1-365 days)',
   'systemConfig.retentionDaysInvalid': 'Retention days must be between 1-365',
   'systemConfig.routeProcessTtl': 'Route Process TTL (hours)',
-  'systemConfig.routeProcessTtlHint': 'Route process details (candidate routing, skip, retry) are cleared after this many hours. Leave empty or set 0 to follow the log retention days and be cleaned together with logs. Cleanup does not affect channel statistics or the retry badge in the request list.',
-  'systemConfig.routeProcessTtlPlaceholder': 'Follow log retention',
+  'systemConfig.routeProcessTtlHint': 'Route process details (candidate routing, skip, retry) are cleared after this many hours. Leave empty to follow the Raw Request Data TTL and be cleaned together with raw data (normal records use the normal TTL, retried/failed records use the retry/fail TTL); set 0 to follow the log retention days and be cleaned together with logs. Cleanup does not affect channel statistics or the retry badge in the request list.',
+  'systemConfig.routeProcessTtlPlaceholder': 'Follow raw request data',
   'systemConfig.routeProcessTtlInvalid': 'Route process TTL must be between 0-8760 hours (or left empty)',
 
   'systemConfig.requestDataManagement': 'Raw Request Data',

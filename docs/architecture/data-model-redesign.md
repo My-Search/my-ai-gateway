@@ -109,7 +109,9 @@
 
 ### 3.4 `channel_attempts`（渠道尝试事实表）
 
-路由过程明细（候选 `start` / `skip` / `retry`）可以按 `route_process_ttl_hours` 独立清理，
+路由过程明细（候选 `start` / `skip` / `retry`）按 `route_process_ttl_hours` 清理：默认留空时
+跟随「原始请求数据」保留时长同步清理（普通 trace 按普通 TTL、重试/失败 trace 按重试/失败 TTL，
+与 `request_log_payloads` 清理口径一致）；`0` 表示跟随日志保留天数；正整数按独立小时数清理。
 清理时候选 `start` 行的尝试事实在同一事务内迁入本表，保证渠道尝试级统计（立方体重建、
 首尾不足整点修正、仪表盘 `% 渠道模型` 趋势）的 `attempts` 口径不因清理而丢失。
 
@@ -179,7 +181,7 @@
 | 入口模型列表统计 / 趋势 | `log_stats_daily` + `request_traces`（当日 10 分钟桶） |
 | 渠道 / 密钥用量详情 | 累计与今日/本周/本月读立方体；「最近 30 条」均值读窄明细表覆盖索引 |
 | 入口模型关联 24h 性能 | `request_logs` 窄表 + `idx_logs_perf` 覆盖索引 |
-| 清理过期日志 | 删 `request_logs` / `request_traces` / `request_log_payloads` / `channel_attempts`，**保留统计立方体**；`route_process_ttl_hours` 到期时只删路由过程明细，候选尝试先迁入 `channel_attempts`，统计不受影响 |
+| 清理过期日志 | 删 `request_logs` / `request_traces` / `request_log_payloads` / `channel_attempts`，**保留统计立方体**；`route_process_ttl_hours` 留空（默认）跟随原始请求数据 TTL 同步清理、`0` 随日志保留天数、正整数按独立 TTL 清理，到期时只删路由过程明细，候选尝试先迁入 `channel_attempts`，统计不受影响 |
 
 ## 6. 迁移（v2.0.0，启动时自动执行，幂等）
 

@@ -188,8 +188,9 @@ func TestCleanExpiredRouteProcessPreservesPayloadRetryClassification(t *testing.
 }
 
 // TestRunLogCleanupRouteProcessTTL drives the real cleanup entry point with the
-// system-config value: empty (default) and 0 follow log retention, while a
-// positive value expires only route-process rows older than the TTL.
+// system-config value: empty (default) follows raw request data TTL, 0 follows
+// log retention, and a positive value expires only route-process rows older
+// than that TTL.
 func TestRunLogCleanupRouteProcessTTL(t *testing.T) {
 	st := newV2TestStore(t)
 	ctx := context.Background()
@@ -205,11 +206,11 @@ func TestRunLogCleanupRouteProcessTTL(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
-	configuredAt := now.Add(-10 * time.Hour)
-	recentAt := now.Add(-2 * time.Hour)
+	rawExpiredAt := now.Add(-10 * time.Hour)
+	recentAt := now.Add(-1 * time.Hour)
 	expiredAt := now.AddDate(0, 0, -8)
 
-	events := append(routeProcessTraceEvents("t-ttl", configuredAt), routeProcessTraceEvents("t-keep", recentAt)...)
+	events := append(routeProcessTraceEvents("t-raw", rawExpiredAt), routeProcessTraceEvents("t-keep", recentAt)...)
 	events = append(events,
 		logEvent{TraceID: "t-exp", Phase: "start", At: expiredAt, ModelName: "m1"},
 		logEvent{TraceID: "t-exp", Phase: "start", At: expiredAt.Add(time.Millisecond), ModelName: "m1",
@@ -220,45 +221,55 @@ func TestRunLogCleanupRouteProcessTTL(t *testing.T) {
 			ChannelName: "c1", ChannelModelName: "cm1"},
 	)
 	insertLogEvents(t, st, events...)
+	beforeCube := snapshotChannelCube(t, st)
 
-	// Default (empty) = follow log retention: t-ttl is only 10h old (retention
-	// 7d), so its route rows must stay; t-exp is past retention and is removed.
+	// Default (empty) follows raw request data TTL (4h): t-raw is 10h old so its
+	// route rows expire together with its raw data; t-keep (1h old) stays; t-exp
+	// is past log retention and is removed entirely.
 	runLogCleanup(ctx, st, cfgSvc)
-	for _, tid := range []string{"t-ttl", "t-keep"} {
-		if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = ?`, tid); n != 6 {
-			t.Errorf("%s logs after default cleanup = %d, want 6 (route rows kept until log retention)", tid, n)
-		}
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-raw'`); n != 2 {
+		t.Errorf("t-raw logs after default cleanup = %d, want 2 (route rows follow raw data TTL)", n)
+	}
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-keep'`); n != 6 {
+		t.Errorf("t-keep logs after default cleanup = %d, want 6 (within raw data TTL)", n)
 	}
 	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-exp'`); n != 0 {
 		t.Errorf("t-exp logs after retention cleanup = %d, want 0", n)
 	}
-	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM channel_attempts`); n != 0 {
-		t.Errorf("channel_attempts after retention cleanup = %d, want 0", n)
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM channel_attempts WHERE trace_id = 't-raw'`); n != 2 {
+		t.Errorf("t-raw channel_attempts = %d, want 2", n)
+	}
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM channel_attempts`); n != 2 {
+		t.Errorf("channel_attempts after default cleanup = %d, want 2 (t-exp removed with retention)", n)
+	}
+	if afterCube := snapshotChannelCube(t, st); afterCube != beforeCube {
+		t.Errorf("channel cube changed after default cleanup:\nbefore=%s\nafter=%s", beforeCube, afterCube)
 	}
 
-	beforeCube := snapshotChannelCube(t, st)
-
-	// Positive TTL: only t-ttl's route rows expire; attempts are migrated and
-	// the channel stats cube stays identical.
-	if err := cfgSvc.UpdateSystemConfig(ctx, map[string]string{"route_process_ttl_hours": "5"}); err != nil {
+	// Positive TTL: t-positive is 3h old (still inside raw data TTL 4h), but an
+	// explicit route TTL of 2h expires its route rows; t-keep (1h old) stays.
+	positiveAt := now.Add(-3 * time.Hour)
+	insertLogEvents(t, st, routeProcessTraceEvents("t-positive", positiveAt)...)
+	beforeCube = snapshotChannelCube(t, st)
+	if err := cfgSvc.UpdateSystemConfig(ctx, map[string]string{"route_process_ttl_hours": "2"}); err != nil {
 		t.Fatalf("update ttl: %v", err)
 	}
 	runLogCleanup(ctx, st, cfgSvc)
-	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-ttl'`); n != 2 {
-		t.Errorf("t-ttl logs after route TTL cleanup = %d, want 2", n)
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-positive'`); n != 2 {
+		t.Errorf("t-positive logs after route TTL cleanup = %d, want 2", n)
 	}
 	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-keep'`); n != 6 {
 		t.Errorf("t-keep logs after route TTL cleanup = %d, want 6 (within TTL)", n)
 	}
-	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM channel_attempts WHERE trace_id = 't-ttl'`); n != 2 {
-		t.Errorf("t-ttl channel_attempts = %d, want 2", n)
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM channel_attempts WHERE trace_id = 't-positive'`); n != 2 {
+		t.Errorf("t-positive channel_attempts = %d, want 2", n)
 	}
 	if afterCube := snapshotChannelCube(t, st); afterCube != beforeCube {
 		t.Errorf("channel cube changed after route TTL cleanup:\nbefore=%s\nafter=%s", beforeCube, afterCube)
 	}
 
-	// 0 also means follow log retention: a similarly aged trace keeps its route
-	// rows when the next cleanup runs.
+	// 0 means follow log retention: a 9h-old trace keeps its route rows when the
+	// next cleanup runs (retention is 7d).
 	zeroAt := now.Add(-9 * time.Hour)
 	insertLogEvents(t, st, routeProcessTraceEvents("t-zero", zeroAt)...)
 	if err := cfgSvc.UpdateSystemConfig(ctx, map[string]string{"route_process_ttl_hours": "0"}); err != nil {
@@ -267,6 +278,93 @@ func TestRunLogCleanupRouteProcessTTL(t *testing.T) {
 	runLogCleanup(ctx, st, cfgSvc)
 	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-zero'`); n != 6 {
 		t.Errorf("t-zero logs with TTL 0 = %d, want 6 (follows log retention)", n)
+	}
+}
+
+// TestRunLogCleanupRouteProcessFollowsRawDataTTLs verifies that the default
+// (empty) route-process TTL mirrors raw request data cleanup per trace class:
+// normal traces follow the normal TTL while retried/failed traces follow the
+// retry/fail TTL, so route rows expire together with their raw request data.
+func TestRunLogCleanupRouteProcessFollowsRawDataTTLs(t *testing.T) {
+	st := newV2TestStore(t)
+	ctx := context.Background()
+	cfgSvc := service.NewConfigService(st)
+	if err := cfgSvc.UpdateSystemConfig(ctx, map[string]string{
+		"log_cleanup_enabled":     "1",
+		"log_retention_days":      "7",
+		"request_body_ttl_hours":  "4",
+		"retry_fail_ttl_hours":    "24",
+		"route_process_ttl_hours": "",
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	now := time.Now().UTC()
+	at := now.Add(-10 * time.Hour)
+	insertLogEvents(t, st, append(
+		[]logEvent{
+			// normal trace with raw data
+			{TraceID: "t-normal", Phase: "start", At: at, ModelName: "m1", HasPayload: true},
+			{TraceID: "t-normal", Phase: "start", At: at.Add(time.Millisecond), ModelName: "m1",
+				ChannelName: "c1", ChannelModelName: "cm1"},
+			{TraceID: "t-normal", Phase: "skip", At: at.Add(2 * time.Millisecond), ModelName: "m1"},
+			{TraceID: "t-normal", Phase: "success", At: at.Add(3 * time.Millisecond), ModelName: "m1",
+				ChannelName: "c1", ChannelModelName: "cm1"},
+		},
+		routeProcessTraceEventsWithPayload("t-retry", at)...,
+	)...)
+
+	runLogCleanup(ctx, st, cfgSvc)
+	// normal: 10h > normal TTL 4h -> route rows cleaned, raw data cleaned.
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-normal'`); n != 2 {
+		t.Errorf("t-normal logs = %d, want 2 (normal raw TTL expired)", n)
+	}
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_log_payloads WHERE trace_id = 't-normal'`); n != 0 {
+		t.Errorf("t-normal payload = %d, want 0 (normal raw TTL expired)", n)
+	}
+	// retry: 10h < retry/fail TTL 24h -> route rows and raw data both kept.
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-retry'`); n != 6 {
+		t.Errorf("t-retry logs = %d, want 6 (retry/fail TTL not expired)", n)
+	}
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_log_payloads WHERE trace_id = 't-retry'`); n != 1 {
+		t.Errorf("t-retry payload = %d, want 1 (retry/fail TTL not expired)", n)
+	}
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM channel_attempts WHERE trace_id = 't-normal'`); n != 1 {
+		t.Fatalf("t-normal channel_attempts = %d, want 1", n)
+	}
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM channel_attempts WHERE trace_id = 't-retry'`); n != 0 {
+		t.Errorf("t-retry channel_attempts = %d, want 0 (route rows not cleaned yet)", n)
+	}
+
+	// Once retry/fail TTL falls back to the normal TTL, t-retry expires too.
+	if err := cfgSvc.UpdateSystemConfig(ctx, map[string]string{"retry_fail_ttl_hours": ""}); err != nil {
+		t.Fatalf("update retry/fail ttl: %v", err)
+	}
+	runLogCleanup(ctx, st, cfgSvc)
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM request_logs WHERE trace_id = 't-retry'`); n != 2 {
+		t.Errorf("t-retry logs after fallback TTL = %d, want 2", n)
+	}
+	if n := countRows(t, st, `SELECT COUNT(*) AS n FROM channel_attempts WHERE trace_id = 't-retry'`); n != 2 {
+		t.Errorf("t-retry channel_attempts after cleanup = %d, want 2", n)
+	}
+}
+
+// routeProcessTraceEventsWithPayload builds a retried trace whose start event
+// carries raw request data (payload inserted by insertLogEvents).
+func routeProcessTraceEventsWithPayload(traceID string, at time.Time) []logEvent {
+	return []logEvent{
+		{TraceID: traceID, Phase: "start", At: at, ModelName: "m1", HasPayload: true},
+		{TraceID: traceID, Phase: "start", At: at.Add(time.Millisecond), ModelName: "m1",
+			ChannelName: "c1", ChannelModelName: "cm1"},
+		{TraceID: traceID, Phase: "retry", At: at.Add(5 * time.Second), ModelName: "m1",
+			ChannelName: "c1", ChannelModelName: "cm1", ResponseTimeMs: 100},
+		{TraceID: traceID, Phase: "skip", At: at.Add(6 * time.Second), ModelName: "m1",
+			ChannelName: "c2", ChannelModelName: "cm2"},
+		{TraceID: traceID, Phase: "start", At: at.Add(7 * time.Second), ModelName: "m1",
+			ChannelName: "c2", ChannelModelName: "cm2"},
+		{TraceID: traceID, Phase: "success", At: at.Add(10 * time.Second), ModelName: "m1",
+			ChannelName: "c2", ChannelModelName: "cm2",
+			ResponseTimeMs: 500, FirstByteMs: 100, PromptTokens: 3, CompletionTokens: 7, TotalTokens: 10},
 	}
 }
 
@@ -282,6 +380,13 @@ func TestRouteProcessTTLConfigAPI(t *testing.T) {
 	}
 	if _, ok := cfgSvc.GetSystemConfig(ctx)["route_process_ttl_hours"]; !ok {
 		t.Fatal("GetSystemConfig missing route_process_ttl_hours")
+	}
+	descRow, err := st.QueryOne(ctx, `SELECT description FROM admin_config WHERE config_key = 'route_process_ttl_hours'`)
+	if err != nil || descRow == nil {
+		t.Fatalf("read config description: %v", err)
+	}
+	if !strings.Contains(descRow.Str("description"), "留空=跟随原始请求数据") {
+		t.Errorf("config description not migrated to new default semantics: %q", descRow.Str("description"))
 	}
 
 	gin.SetMode(gin.TestMode)
@@ -332,8 +437,8 @@ func TestRouteProcessTTLConfigAPI(t *testing.T) {
 		}
 	}
 
-	// Empty submission must persist as empty (follow log retention), not fall
-	// back to a non-empty default.
+	// Empty submission must persist as empty (follow raw request data TTL), not
+	// fall back to a non-empty default.
 	if resp := put(""); resp["success"] != true {
 		t.Fatalf("PUT empty rejected: %v", resp)
 	}

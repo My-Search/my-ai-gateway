@@ -1069,6 +1069,20 @@ CREATE INDEX IF NOT EXISTS idx_channel_attempts_trace
     ON channel_attempts(trace_id, channel_model_name);
 
 INSERT OR IGNORE INTO admin_config (config_key, config_value, description) VALUES
-('route_process_ttl_hours', '', '路由过程保留时长（小时），超过此时间的路由过程明细（路由到候选/跳过/重试）将被清理，留空或 0=跟随日志保留天数，随日志一并清理');
+('route_process_ttl_hours', '', '路由过程保留时长（小时），超过此时间的路由过程明细（路由到候选/跳过/重试）将被清理，留空=跟随原始请求数据保留时长同步清理，0=跟随日志保留天数，随日志一并清理');
+
+ANALYZE;
+
+-- ========================================
+-- VERSION:v1.62.0
+-- 调整路由过程保留时长（route_process_ttl_hours）默认语义：
+-- 留空 = 跟随「原始请求数据」保留时长同步清理（普通 trace 按普通 TTL、
+-- 重试/失败 trace 按重试/失败 TTL），0 = 跟随日志保留天数，正整数 = 独立按小时清理。
+-- 更新已存在配置的说明文案；无表结构变更。
+-- ========================================
+
+UPDATE admin_config
+   SET description = '路由过程保留时长（小时），超过此时间的路由过程明细（路由到候选/跳过/重试）将被清理，留空=跟随原始请求数据保留时长同步清理，0=跟随日志保留天数，随日志一并清理'
+ WHERE config_key = 'route_process_ttl_hours';
 
 ANALYZE;

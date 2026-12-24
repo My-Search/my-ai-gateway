@@ -558,18 +558,29 @@ func runLogCleanup(ctx context.Context, st *store.Store, cfgSvc *service.ConfigS
 		slog.Info("清理原始请求数据", "normalTtlHours", ttlHours, "retryFailTtlHours", retryFailTTL, "rows", n1+n2)
 	}
 
-	// 3. 路由过程明细 TTL（留空或 0 = 跟随日志保留天数，由步骤 1 随日志一并清理）。
+	// 3. 路由过程明细 TTL：
+	//   - 留空（默认）：跟随「原始请求数据」保留时长同步清理——普通记录按其 TTL、
+	//     重试/失败记录按重试/失败 TTL，与原始请求数据清理口径完全一致；
+	//   - 0：跟随日志保留天数，由步骤 1 随日志一并清理；
+	//   - 正整数：按独立的小时数提前清理。
 	// 清理的只是展示用中间事件行（候选「路由到渠道」/ skip / retry）；候选尝试
 	// 事实会在同一事务里迁入 channel_attempts，统计口径保持不变。
-	if raw := strings.TrimSpace(cfgSvc.GetValue(ctx, service.KeyRouteProcessTTLHours, "")); raw != "" {
-		if ttlHours := cfgSvc.IntValue(ctx, service.KeyRouteProcessTTLHours, 0); ttlHours > 0 {
-			routeCutoffMs := time.Now().UTC().Add(-time.Duration(ttlHours) * time.Hour).UnixMilli()
-			n, err := cleanExpiredRouteProcess(ctx, st, routeCutoffMs)
-			if err != nil {
-				slog.Warn("清理路由过程失败", "error", err)
-			} else if n > 0 {
-				slog.Info("清理过期路由过程", "ttlHours", ttlHours, "rows", n)
-			}
+	routeRaw := strings.TrimSpace(cfgSvc.GetValue(ctx, service.KeyRouteProcessTTLHours, ""))
+	if routeRaw == "" {
+		n, err := cleanExpiredRouteProcessWithRawData(ctx, st, ttlHours, retryFailTTL)
+		if err != nil {
+			slog.Warn("清理路由过程失败", "error", err)
+		} else if n > 0 {
+			slog.Info("清理过期路由过程", "mode", "follow_raw_request_data",
+				"normalTtlHours", ttlHours, "retryFailTtlHours", retryFailTTL, "rows", n)
+		}
+	} else if routeTTL := cfgSvc.IntValue(ctx, service.KeyRouteProcessTTLHours, 0); routeTTL > 0 {
+		routeCutoffMs := time.Now().UTC().Add(-time.Duration(routeTTL) * time.Hour).UnixMilli()
+		n, err := cleanExpiredRouteProcess(ctx, st, routeCutoffMs)
+		if err != nil {
+			slog.Warn("清理路由过程失败", "error", err)
+		} else if n > 0 {
+			slog.Info("清理过期路由过程", "ttlHours", routeTTL, "rows", n)
 		}
 	}
 
@@ -609,31 +620,77 @@ func runLogCleanup(ctx context.Context, st *store.Store, cfgSvc *service.ConfigS
 	}
 }
 
-// cleanExpiredRouteProcess 清理超期的路由过程明细行（候选「路由到渠道」start /
-// skip / retry），并把候选 start 的尝试事实迁入 channel_attempts，保证渠道尝试级
-// 统计、% 渠道模型趋势以及统计立方体重建不受清理影响。
-//
-// 迁移与删除在同一事务内完成；channel_attempts.log_id 为主键，事务提交后同一
-// log_id 只存在于 channel_attempts，与 request_logs 互斥，不会重复计数。
+// 与原始请求数据清理一致的 trace 分类条件：重试过（retry_count > 0）或最终失败
+// （phase = 'fail'）走重试/失败 TTL，其余走普通 TTL。
+const (
+	routeProcessRetryFailCond = `EXISTS (SELECT 1 FROM request_traces t
+		WHERE t.trace_id = request_logs.trace_id
+		  AND (t.retry_count > 0 OR t.phase = 'fail'))`
+	routeProcessNormalCond = `NOT EXISTS (SELECT 1 FROM request_traces t
+		WHERE t.trace_id = request_logs.trace_id
+		  AND (t.retry_count > 0 OR t.phase = 'fail'))`
+)
+
+// migrateAndDeleteRouteProcess 在给定事务内迁移候选 start 尝试事实并删除超期的
+// 路由过程明细行；traceCond 为空表示不按 trace 分类（显式配置单一 TTL 的场景）。
+func migrateAndDeleteRouteProcess(ctx context.Context, tx *sql.Tx, st *store.Store, cutoffMs int64, traceCond string) (int64, error) {
+	cond := ""
+	if traceCond != "" {
+		cond = " AND " + traceCond
+	}
+	if _, err := tx.ExecContext(ctx, st.Translate(
+		`INSERT OR IGNORE INTO channel_attempts (log_id, trace_id, created_at, channel_name, channel_model_name)
+		 SELECT id, trace_id, created_at, channel_name, channel_model_name
+		   FROM request_logs
+		  WHERE created_at < ? AND phase = 'start' AND channel_name != ''`+cond), cutoffMs); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, st.Translate(
+		`DELETE FROM request_logs
+		  WHERE created_at < ?
+		    AND (phase IN ('skip', 'retry')
+		         OR (phase = 'start' AND channel_name != ''))`+cond), cutoffMs)
+	if err != nil {
+		return 0, err
+	}
+	deleted, _ := res.RowsAffected()
+	return deleted, nil
+}
+
+// cleanExpiredRouteProcess 按单一 cutoff 清理路由过程明细（显式配置了正整数
+// route_process_ttl_hours 时使用）。
 func cleanExpiredRouteProcess(ctx context.Context, st *store.Store, cutoffMs int64) (int64, error) {
 	var deleted int64
 	err := st.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, st.Translate(
-			`INSERT OR IGNORE INTO channel_attempts (log_id, trace_id, created_at, channel_name, channel_model_name)
-			 SELECT id, trace_id, created_at, channel_name, channel_model_name
-			   FROM request_logs
-			  WHERE created_at < ? AND phase = 'start' AND channel_name != ''`), cutoffMs); err != nil {
-			return err
-		}
-		res, err := tx.ExecContext(ctx, st.Translate(
-			`DELETE FROM request_logs
-			  WHERE created_at < ?
-			    AND (phase IN ('skip', 'retry')
-			         OR (phase = 'start' AND channel_name != ''))`), cutoffMs)
+		n, err := migrateAndDeleteRouteProcess(ctx, tx, st, cutoffMs, "")
+		deleted = n
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
+}
+
+// cleanExpiredRouteProcessWithRawData 在 route_process_ttl_hours 留空（默认）时
+// 跟随「原始请求数据」保留时长同步清理路由过程明细：普通 trace 用普通 TTL、
+// 重试/失败 trace 用重试/失败 TTL，与 cleanExpiredRequestData 的判定完全一致，
+// 因此路由过程行与对应的原始请求数据在同一轮清理中到期。
+func cleanExpiredRouteProcessWithRawData(ctx context.Context, st *store.Store, normalTTLHours, retryFailTTLHours int) (int64, error) {
+	now := time.Now().UTC()
+	normalCutoffMs := now.Add(-time.Duration(normalTTLHours) * time.Hour).UnixMilli()
+	retryFailCutoffMs := now.Add(-time.Duration(retryFailTTLHours) * time.Hour).UnixMilli()
+	var deleted int64
+	err := st.Tx(ctx, func(tx *sql.Tx) error {
+		n1, err := migrateAndDeleteRouteProcess(ctx, tx, st, retryFailCutoffMs, routeProcessRetryFailCond)
 		if err != nil {
 			return err
 		}
-		deleted, _ = res.RowsAffected()
+		n2, err := migrateAndDeleteRouteProcess(ctx, tx, st, normalCutoffMs, routeProcessNormalCond)
+		if err != nil {
+			return err
+		}
+		deleted = n1 + n2
 		return nil
 	})
 	if err != nil {
