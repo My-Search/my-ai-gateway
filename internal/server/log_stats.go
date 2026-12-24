@@ -5,7 +5,8 @@ package server
 // 核心思路（详见 docs/architecture/data-model-redesign.md）：
 //   - log_stats_hourly / channel_stats_hourly 是按 UTC 整点分桶的预聚合小表；
 //   - 任意 [since, until) 窗口：先对整点覆盖区间查立方体，再把首尾不足整点
-//     的两段用 request_traces / request_logs 明细做减法修正（指标全是可加量）。
+//     的两段用 request_traces / request_logs 与 channel_attempts 明细做减法修正
+//     （指标全是可加量）。
 // 这样所有统计查询都不再扫描明细大表，同时保持任意秒级窗口精确。
 
 import (
@@ -104,7 +105,9 @@ var channelCubeMetricExprs = [metricCount]string{
 }
 
 var channelRawMetricExprs = [metricCount]string{
-	"COALESCE(SUM(CASE WHEN phase='start' THEN 1 ELSE 0 END),0)",
+	// 尝试次数由 channelAttemptMetricExprs 单独统计（request_logs 候选行 +
+	// channel_attempts），这里只统计 success 终态行上的指标。
+	"",
 	"COALESCE(SUM(CASE WHEN phase='success' THEN 1 ELSE 0 END),0)",
 	"", "",
 	"", "",
@@ -117,6 +120,14 @@ var channelRawMetricExprs = [metricCount]string{
 	"COALESCE(SUM(CASE WHEN phase='success' THEN 1 ELSE 0 END),0)",
 	"COALESCE(SUM(CASE WHEN phase='success' AND completion_tokens>0 AND response_time_ms>0 THEN completion_tokens*1000.0/response_time_ms ELSE 0 END),0)",
 	"COALESCE(SUM(CASE WHEN phase='success' AND completion_tokens>0 AND response_time_ms>0 THEN 1 ELSE 0 END),0)",
+}
+
+// channelAttemptMetricExprs 统计候选尝试次数（渠道 attempts）：数据来自
+// channel_attempts（路由过程清理迁移出的候选尝试）与 request_logs 中尚未清理的
+// 候选 start 行（phase='start' AND channel_name != ”）的并集。
+var channelAttemptMetricExprs = [metricCount]string{
+	"COUNT(*)",
+	"", "", "", "", "", "", "", "", "", "", "", "", "", "",
 }
 
 func traceDimFilter(f statsFilter, cube bool) (string, []any) {
@@ -186,7 +197,7 @@ func validGroupCols(groupBy []string, allowed ...string) []string {
 type metricVec [metricCount]float64
 
 // rowDimString 读取分组维度列的字符串值；维度列可能是 TEXT 也可能是 INTEGER
-//（如 gateway_api_key_id），Row.Str 只认字符串，这里统一转成字符串。
+// （如 gateway_api_key_id），Row.Str 只认字符串，这里统一转成字符串。
 func rowDimString(r store.Row, col string) string {
 	v, ok := r[col]
 	if !ok || v == nil {
@@ -304,7 +315,7 @@ func traceStatsRange(ctx context.Context, d Deps, since, until time.Time, f stat
 }
 
 // channelStatsRange 聚合 [since, until) 内渠道尝试级指标（来自
-// channel_stats_hourly，首尾用 request_logs 明细修正）。
+// channel_stats_hourly，首尾用 request_logs / channel_attempts 明细修正）。
 func channelStatsRange(ctx context.Context, d Deps, since, until time.Time, f statsFilter, groupBy []string) (map[string]metricVec, error) {
 	groupBy = validGroupCols(groupBy, "channel_name", "channel_model_name")
 	out := make(map[string]metricVec)
@@ -340,10 +351,41 @@ func channelStatsRange(ctx context.Context, d Deps, since, until time.Time, f st
 		if toMs <= fromMs {
 			return nil
 		}
-		rawSel := make([]string, 0, len(groupBy)+metricCount)
-		for _, g := range groupBy {
-			rawSel = append(rawSel, g)
+		groupSuffix := ""
+		if len(groupBy) > 0 {
+			groupSuffix = " GROUP BY " + strings.Join(groupBy, ", ")
 		}
+		dimCols := "1"
+		if len(groupBy) > 0 {
+			dimCols = strings.Join(groupBy, ", ")
+		}
+
+		// 1) 候选尝试次数：channel_attempts（路由过程清理迁移出的候选尝试）
+		//    + request_logs（尚未清理的候选 start 行）。二者在同一事务里迁移
+		//    并删除，按 log_id 互斥，不会重复计数。
+		attemptSel := make([]string, 0, len(groupBy)+1)
+		attemptSel = append(attemptSel, groupBy...)
+		attemptSel = append(attemptSel, "COUNT(*) AS "+metricNames[mRequests])
+		aq := "SELECT " + strings.Join(attemptSel, ", ") + " FROM (" +
+			"SELECT " + dimCols + " FROM channel_attempts WHERE created_at >= ? AND created_at < ?" + filterSQL +
+			" UNION ALL " +
+			"SELECT " + dimCols + " FROM request_logs WHERE phase = 'start' AND channel_name != '' AND created_at >= ? AND created_at < ?" + filterSQL +
+			") t" + groupSuffix
+		aargs := make([]any, 0, 4+2*len(filterArgs))
+		aargs = append(aargs, fromMs, toMs)
+		aargs = append(aargs, filterArgs...)
+		aargs = append(aargs, fromMs, toMs)
+		aargs = append(aargs, filterArgs...)
+		rows, err := d.Store.QueryReadOnly(ctx, aq, aargs...)
+		if err != nil {
+			return err
+		}
+		accumulateRows(out, rows, groupBy, channelAttemptMetricExprs[:], -1)
+
+		// 2) 成功次数 / token / 耗时：只来自 request_logs 的 success 终态行，
+		//    路由过程清理不会删除终态行。
+		rawSel := make([]string, 0, len(groupBy)+metricCount)
+		rawSel = append(rawSel, groupBy...)
 		for i := 0; i < metricCount; i++ {
 			if channelRawMetricExprs[i] == "" {
 				continue
@@ -351,12 +393,11 @@ func channelStatsRange(ctx context.Context, d Deps, since, until time.Time, f st
 			rawSel = append(rawSel, channelRawMetricExprs[i]+" AS "+metricNames[i])
 		}
 		rq := "SELECT " + strings.Join(rawSel, ", ") +
-			" FROM request_logs WHERE phase IN ('start','success') AND channel_name != '' AND created_at >= ? AND created_at < ?" + filterSQL
-		rargs := append([]any{fromMs, toMs}, filterArgs...)
-		if len(groupBy) > 0 {
-			rq += " GROUP BY " + strings.Join(groupBy, ", ")
-		}
-		rows, err := d.Store.QueryReadOnly(ctx, rq, rargs...)
+			" FROM request_logs WHERE phase = 'success' AND channel_name != '' AND created_at >= ? AND created_at < ?" + filterSQL + groupSuffix
+		rargs := make([]any, 0, 2+len(filterArgs))
+		rargs = append(rargs, fromMs, toMs)
+		rargs = append(rargs, filterArgs...)
+		rows, err = d.Store.QueryReadOnly(ctx, rq, rargs...)
 		if err != nil {
 			return err
 		}
@@ -405,14 +446,14 @@ func metricRow(name string, v metricVec, key string, groupBy []string) store.Row
 
 // traceTotals 是 [since, until) 的请求级汇总。
 type traceTotals struct {
-	Requests       int64
-	Success        int64
-	Fail           int64
-	TotalTokens    int64
-	AvgTTFB        float64
-	AvgSpeed       float64
-	HasTTFB        bool
-	HasSpeed       bool
+	Requests    int64
+	Success     int64
+	Fail        int64
+	TotalTokens int64
+	AvgTTFB     float64
+	AvgSpeed    float64
+	HasTTFB     bool
+	HasSpeed    bool
 }
 
 func sumTraceMetrics(m map[string]metricVec) metricVec {

@@ -41,6 +41,14 @@
           <span class="unit">{{ t('cfg.unitDays') }}</span>
         </div>
       </ConfigField>
+
+      <ConfigField :label="t('systemConfig.routeProcessTtl')" :hint="t('systemConfig.routeProcessTtlHint')">
+        <div class="unit-input">
+          <input type="number" class="form-control" v-model.number="form.route_process_ttl_hours"
+                 :placeholder="t('systemConfig.routeProcessTtlPlaceholder')" :min="0" :max="8760" />
+          <span class="unit">{{ t('cfg.unitHours') }}</span>
+        </div>
+      </ConfigField>
     </ConfigSection>
 
     <!-- ══ 原始请求数据 ══ -->
@@ -224,6 +232,8 @@ const sections = computed(() => [
 const form = reactive({
   log_retention_days: 30,
   log_cleanup_enabled: '1',
+  // 空或 0 = 跟随日志保留天数（随日志一并清理），正整数 = 按小时提前清理
+  route_process_ttl_hours: '' as number | '',
   request_body_ttl_hours: 4,
   // 空 = 跟随普通记录保留时长，0 = 跟随日志保留天数
   retry_fail_ttl_hours: '' as number | '',
@@ -266,6 +276,11 @@ async function loadConfig() {
     if (res.data.success && res.data.data) {
       form.log_retention_days = parseInt(res.data.data.log_retention_days) || 30
       form.log_cleanup_enabled = res.data.data.log_cleanup_enabled === '1' ? '1' : '0'
+      // 注意：空字符串表示跟随日志保留天数，不能用 || 兜底（会把空值吞成 0）
+      const routeProcessTtl = res.data.data.route_process_ttl_hours
+      form.route_process_ttl_hours = routeProcessTtl == null || String(routeProcessTtl).trim() === ''
+        ? ''
+        : (parseInt(String(routeProcessTtl)) || 0)
       form.request_body_ttl_hours = parseInt(res.data.data.request_body_ttl_hours) || 0
       // 注意：空字符串表示跟随普通记录保留时长，不能用 || 兜底（会把空值吞成 0）
       const retryFailTtl = res.data.data.retry_fail_ttl_hours
@@ -319,6 +334,14 @@ async function handleSave() {
     }
   }
 
+  if (form.route_process_ttl_hours !== '' && form.route_process_ttl_hours != null) {
+    const ttl = Number(form.route_process_ttl_hours)
+    if (!Number.isInteger(ttl) || ttl < 0 || ttl > 8760) {
+      error.value = t('systemConfig.routeProcessTtlInvalid')
+      return
+    }
+  }
+
   if (form.timeout_min_seconds > form.timeout_max_seconds) {
     error.value = t('systemConfig.timeoutInvalid')
     return
@@ -361,6 +384,10 @@ async function handleSave() {
     const res = await systemApi.updateConfig({
       log_retention_days: String(form.log_retention_days),
       log_cleanup_enabled: form.log_cleanup_enabled,
+      // 空 = 跟随日志保留天数，原样保存空字符串
+      route_process_ttl_hours: form.route_process_ttl_hours === '' || form.route_process_ttl_hours == null
+        ? ''
+        : String(form.route_process_ttl_hours),
       request_body_ttl_hours: String(form.request_body_ttl_hours),
       // 空 = 跟随普通记录保留时长，原样保存空字符串
       retry_fail_ttl_hours: form.retry_fail_ttl_hours === '' || form.retry_fail_ttl_hours == null

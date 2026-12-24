@@ -184,7 +184,7 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 		// （带模型/密钥筛选时走对应的 (维度, ended_at, trace_id) 组合索引）。
 		// 多取一条用于判断 hasMore，不依赖 total 缓存的时效。
 		pageRows, err := d.Store.QueryReadOnly(ctx,
-			`SELECT t.trace_id, t.has_payload FROM request_traces t WHERE 1=1`+w+
+			`SELECT t.trace_id, t.has_payload, t.retry_count FROM request_traces t WHERE 1=1`+w+
 				` ORDER BY t.ended_at DESC, t.trace_id DESC LIMIT ? OFFSET ?`,
 			append(append([]any{}, args...), limit+1, offset)...)
 		if err != nil {
@@ -204,12 +204,16 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 		}
 		traceIDs := make([]string, 0, len(pageRows))
 		hasData := make(map[string]bool, len(pageRows))
+		// 路由过程明细（retry 行）按 TTL 清理后，重试次数仍可从 request_traces
+		// 汇总字段保留，列表摘要不会因清理而丢掉重试标记。
+		storedRetries := make(map[string]int, len(pageRows))
 		for _, r := range pageRows {
 			tid := r.Str("trace_id")
 			traceIDs = append(traceIDs, tid)
 			if r.I64("has_payload", 0) != 0 {
 				hasData[tid] = true
 			}
+			storedRetries[tid] = int(r.I64("retry_count", 0))
 		}
 
 		trees := make([]logTree, 0, len(traceIDs))
@@ -278,6 +282,9 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 						totalTimeMs += int64(*lr.ResponseTimeMs)
 					}
 				}
+				if retryCount == 0 {
+					retryCount = storedRetries[tid]
+				}
 				trees = append(trees, logTree{
 					TraceID:          tid,
 					Logs:             logItems,
@@ -326,6 +333,7 @@ func registerLogRoutes(g *gin.RouterGroup, d Deps) {
 			"DELETE FROM request_log_payloads WHERE created_at < ?",
 			"DELETE FROM request_logs WHERE created_at < ?",
 			"DELETE FROM request_traces WHERE started_at < ?",
+			"DELETE FROM channel_attempts WHERE created_at < ?",
 		} {
 			if _, err := d.Store.Exec(ctx, stmt, cutoffMs); err != nil {
 				httpx.OK(c, httpx.NewOrderedMap().Set("success", false).Set("error", err.Error()))

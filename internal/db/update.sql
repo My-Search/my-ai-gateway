@@ -1037,3 +1037,38 @@ CREATE INDEX IF NOT EXISTS idx_request_logs_key_created_id_trace
     ON request_logs(gateway_api_key_id, created_at, id, trace_id, model_name, api_key_name);
 
 ANALYZE;
+
+-- ========================================
+-- VERSION:v1.61.0
+-- 系统配置：路由过程保留时长（route_process_ttl_hours）+ 渠道尝试事实表 channel_attempts。
+--
+-- 路由过程明细指一次请求在路由阶段的中间事件行：候选「路由到渠道」（phase='start'
+-- 且 channel_name != ''）、跳过（skip）、重试（retry）。它们只用于日志详情展示，
+-- 量级却随候选数与重试次数成倍放大，因此新增独立 TTL（留空或 0 = 跟随日志保留
+-- 天数，日志清理时一并删除；正整数 = 按小时提前清理）。
+--
+-- 清理这些行的同时不能影响任何统计口径：渠道尝试级统计（channel_stats_* 立方体
+-- 重建、仪表盘 % 渠道模型趋势、首尾不足整点的明细修正）原先直接从 request_logs 的
+-- 候选 start 行计算 attempts。新增窄表 channel_attempts 保存被清理候选的
+-- (log_id, trace_id, created_at, channel_name, channel_model_name)，清理时在同一
+-- 事务里先迁入再删除明细；统计查询同时读取「未清理的 request_logs 候选行」与
+-- channel_attempts（两者按时间互斥），口径与清理前完全一致。本表随日志保留天数清理。
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS channel_attempts (
+    log_id INTEGER PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    channel_name TEXT NOT NULL DEFAULT '',
+    channel_model_name TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_channel_attempts_created
+    ON channel_attempts(created_at, channel_name, channel_model_name, trace_id);
+CREATE INDEX IF NOT EXISTS idx_channel_attempts_trace
+    ON channel_attempts(trace_id, channel_model_name);
+
+INSERT OR IGNORE INTO admin_config (config_key, config_value, description) VALUES
+('route_process_ttl_hours', '', '路由过程保留时长（小时），超过此时间的路由过程明细（路由到候选/跳过/重试）将被清理，留空或 0=跟随日志保留天数，随日志一并清理');
+
+ANALYZE;

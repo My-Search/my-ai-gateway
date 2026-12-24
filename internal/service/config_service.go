@@ -18,6 +18,7 @@ const (
 	KeyLogCleanupEnabled               = "log_cleanup_enabled"
 	KeyRequestBodyTTLHours             = "request_body_ttl_hours"
 	KeyRetryFailTTLHours               = "retry_fail_ttl_hours"
+	KeyRouteProcessTTLHours            = "route_process_ttl_hours"
 	KeyTimeoutMinSeconds               = "timeout_min_seconds"
 	KeyTimeoutMaxSeconds               = "timeout_max_seconds"
 	KeyRequestDataSaveLevel            = "request_data_save_level"
@@ -37,6 +38,7 @@ var SystemConfigOrder = []string{
 	KeyLogCleanupEnabled,
 	KeyRequestBodyTTLHours,
 	KeyRetryFailTTLHours,
+	KeyRouteProcessTTLHours,
 	KeyTimeoutMinSeconds,
 	KeyTimeoutMaxSeconds,
 	KeyRequestDataSaveLevel,
@@ -56,6 +58,7 @@ var systemConfigDefaults = map[string]string{
 	KeyLogCleanupEnabled:               "1",
 	KeyRequestBodyTTLHours:             "4",
 	KeyRetryFailTTLHours:               "",
+	KeyRouteProcessTTLHours:            "",
 	KeyTimeoutMinSeconds:               "20",
 	KeyTimeoutMaxSeconds:               "60",
 	KeyRequestDataSaveLevel:            "info",
@@ -86,8 +89,9 @@ func (c *ConfigService) GetValue(ctx context.Context, key, def string) string {
 	if v == "" && def != "" {
 		// Matches the Java behaviour of substituting defaults when the stored
 		// value is missing; an empty string is a legitimate stored value only
-		// for retry_fail_ttl_hours, which has an empty default anyway.
-		if key == KeyRetryFailTTLHours {
+		// for the TTL keys that treat empty as "follow log retention" and have
+		// an empty default anyway.
+		if key == KeyRetryFailTTLHours || key == KeyRouteProcessTTLHours {
 			return ""
 		}
 		if _, ok := systemConfigDefaults[key]; ok {

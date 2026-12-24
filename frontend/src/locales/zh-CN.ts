@@ -697,6 +697,10 @@ export default {
   'systemConfig.retentionDays': '日志保留天数',
   'systemConfig.retentionDaysHint': '超过此天数的日志将被自动清理（1-365 天）',
   'systemConfig.retentionDaysInvalid': '日志保留天数必须在 1-365 之间',
+  'systemConfig.routeProcessTtl': '路由过程保留时长（小时）',
+  'systemConfig.routeProcessTtlHint': '路由到候选渠道、跳过、重试等路由过程明细将在超过此时长后被清理；留空或 0 表示跟随日志保留天数，日志删除时一并清理。清理不会影响渠道统计与请求列表的重试标记。',
+  'systemConfig.routeProcessTtlPlaceholder': '跟随日志保留',
+  'systemConfig.routeProcessTtlInvalid': '路由过程保留时长必须在 0-8760 小时之间（或留空）',
 
   'systemConfig.requestDataManagement': '原始请求数据',
   'systemConfig.requestDataManagementDesc': '配置请求日志中原始请求头/请求体的保留时长，超过时长后将被定时清理以节省存储空间。',

@@ -28,6 +28,7 @@ var systemConfigKeys = map[string]bool{
 	"log_cleanup_enabled":                    true,
 	"request_body_ttl_hours":                 true,
 	"retry_fail_ttl_hours":                   true,
+	"route_process_ttl_hours":                true,
 	"request_data_save_level":                true,
 	"timeout_min_seconds":                    true,
 	"timeout_max_seconds":                    true,
@@ -96,6 +97,14 @@ func registerConfigRoutes(g *gin.RouterGroup, d Deps) {
 					n, err := strconv.Atoi(v)
 					if err != nil || n < 0 || n > 8760 {
 						httpx.OK(c, failureEnvelope("重试/失败数据保留时长必须在 0-8760 小时之间（或留空）"))
+						return
+					}
+				}
+			case "route_process_ttl_hours":
+				if v != "" {
+					n, err := strconv.Atoi(v)
+					if err != nil || n < 0 || n > 8760 {
+						httpx.OK(c, failureEnvelope("路由过程保留时长必须在 0-8760 小时之间（或留空）"))
 						return
 					}
 				}
@@ -377,17 +386,29 @@ func registerDashboardRoutes(g *gin.RouterGroup, d Deps) {
 				series[key][idx] += cnt
 			}
 			if !useHourly {
-				from := "request_logs INDEXED BY idx_logs_perf"
+				bucketExpr := dashBucketSelect(d.Store, "created_at")
+				fromLogs := "request_logs INDEXED BY idx_logs_perf"
 				if d.Store.IsMySQL() {
-					from = "request_logs"
+					fromLogs = "request_logs"
 				}
+				// 候选尝试有两个互斥来源：未清理的 request_logs 候选行，以及被
+				// 路由过程 TTL 清理时迁移出来的 channel_attempts。UNION ALL 后
+				// 再按 trace 去重，口径与清理前一致。
 				rows, _ := d.Store.QueryReadOnlyHeavy(ctx,
-					`SELECT `+dashBucketSelect(d.Store, "created_at")+` AS bucket,
-					        channel_name, channel_model_name, COUNT(DISTINCT trace_id) AS cnt
-					   FROM `+from+`
-					  WHERE phase = 'start' AND created_at >= ? AND created_at < ?
-					    AND channel_model_name != ''
+					`SELECT bucket, channel_name, channel_model_name, COUNT(DISTINCT trace_id) AS cnt
+					   FROM (
+					     SELECT `+bucketExpr+` AS bucket, channel_name, channel_model_name, trace_id
+					       FROM `+fromLogs+`
+					      WHERE phase = 'start' AND created_at >= ? AND created_at < ?
+					        AND channel_model_name != ''
+					     UNION ALL
+					     SELECT `+bucketExpr+` AS bucket, channel_name, channel_model_name, trace_id
+					       FROM channel_attempts
+					      WHERE created_at >= ? AND created_at < ?
+					        AND channel_model_name != ''
+					   ) t
 					  GROUP BY bucket, channel_name, channel_model_name`,
+					sinceMs, bucketMs, sinceMs, untilMs,
 					sinceMs, bucketMs, sinceMs, untilMs)
 				for _, r := range rows {
 					idx, ok := clampBucket(int(r.I64("bucket", -1)))

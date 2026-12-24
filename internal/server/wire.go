@@ -8,6 +8,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"io"
 	"log/slog"
 	"net/http"
@@ -524,6 +525,7 @@ func runLogCleanup(ctx context.Context, st *store.Store, cfgSvc *service.ConfigS
 		"DELETE FROM request_log_payloads WHERE created_at < ?",
 		"DELETE FROM request_logs WHERE created_at < ?",
 		"DELETE FROM request_traces WHERE started_at < ?",
+		"DELETE FROM channel_attempts WHERE created_at < ?",
 	} {
 		if n, err := st.Exec(ctx, stmt, cutoffMs); err == nil {
 			cleaned += n
@@ -554,6 +556,21 @@ func runLogCleanup(ctx context.Context, st *store.Store, cfgSvc *service.ConfigS
 	}
 	if n1, n2 := cleanExpiredRequestData(ctx, st, ttlHours, retryFailTTL); n1+n2 > 0 {
 		slog.Info("清理原始请求数据", "normalTtlHours", ttlHours, "retryFailTtlHours", retryFailTTL, "rows", n1+n2)
+	}
+
+	// 3. 路由过程明细 TTL（留空或 0 = 跟随日志保留天数，由步骤 1 随日志一并清理）。
+	// 清理的只是展示用中间事件行（候选「路由到渠道」/ skip / retry）；候选尝试
+	// 事实会在同一事务里迁入 channel_attempts，统计口径保持不变。
+	if raw := strings.TrimSpace(cfgSvc.GetValue(ctx, service.KeyRouteProcessTTLHours, "")); raw != "" {
+		if ttlHours := cfgSvc.IntValue(ctx, service.KeyRouteProcessTTLHours, 0); ttlHours > 0 {
+			routeCutoffMs := time.Now().UTC().Add(-time.Duration(ttlHours) * time.Hour).UnixMilli()
+			n, err := cleanExpiredRouteProcess(ctx, st, routeCutoffMs)
+			if err != nil {
+				slog.Warn("清理路由过程失败", "error", err)
+			} else if n > 0 {
+				slog.Info("清理过期路由过程", "ttlHours", ttlHours, "rows", n)
+			}
+		}
 	}
 
 	// The following maintenance steps are SQLite file-level housekeeping
@@ -592,6 +609,39 @@ func runLogCleanup(ctx context.Context, st *store.Store, cfgSvc *service.ConfigS
 	}
 }
 
+// cleanExpiredRouteProcess 清理超期的路由过程明细行（候选「路由到渠道」start /
+// skip / retry），并把候选 start 的尝试事实迁入 channel_attempts，保证渠道尝试级
+// 统计、% 渠道模型趋势以及统计立方体重建不受清理影响。
+//
+// 迁移与删除在同一事务内完成；channel_attempts.log_id 为主键，事务提交后同一
+// log_id 只存在于 channel_attempts，与 request_logs 互斥，不会重复计数。
+func cleanExpiredRouteProcess(ctx context.Context, st *store.Store, cutoffMs int64) (int64, error) {
+	var deleted int64
+	err := st.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, st.Translate(
+			`INSERT OR IGNORE INTO channel_attempts (log_id, trace_id, created_at, channel_name, channel_model_name)
+			 SELECT id, trace_id, created_at, channel_name, channel_model_name
+			   FROM request_logs
+			  WHERE created_at < ? AND phase = 'start' AND channel_name != ''`), cutoffMs); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, st.Translate(
+			`DELETE FROM request_logs
+			  WHERE created_at < ?
+			    AND (phase IN ('skip', 'retry')
+			         OR (phase = 'start' AND channel_name != ''))`), cutoffMs)
+		if err != nil {
+			return err
+		}
+		deleted, _ = res.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return deleted, nil
+}
+
 // cleanExpiredRequestData mirrors RequestLogService.cleanExpiredRequestData.
 //
 // Both statements get a bare-date prefix on created_at for the same reason as the
@@ -604,19 +654,23 @@ func cleanExpiredRequestData(ctx context.Context, st *store.Store, ttlHours, ret
 	retryFailCutoffMs := time.Now().UTC().Add(-time.Duration(retryFailTTLHours) * time.Hour).UnixMilli()
 	normalCutoffMs := time.Now().UTC().Add(-time.Duration(ttlHours) * time.Hour).UnixMilli()
 
-	// v2：payload 独立成表，直接按 created_at 索引删除；是否重试/失败通过
-	// request_logs(trace_id, ...) 索引探测。
+	// v2：payload 独立成表，直接按 created_at 索引删除；是否重试/失败从
+	// request_traces 汇总判断（retry_count > 0 或最终 phase = 'fail'），不能再看
+	// request_logs 的 retry/fail 行——路由过程清理会先删掉 retry 行，若仍按明细
+	// 探测，重试成功请求的原始数据会被误当成普通记录而提前清理。
 	n1, _ := st.Exec(ctx,
 		`DELETE FROM request_log_payloads
 		  WHERE created_at < ?
-		    AND EXISTS (SELECT 1 FROM request_logs b
-		                 WHERE b.trace_id = request_log_payloads.trace_id AND b.phase IN ('retry','fail'))`,
+		    AND EXISTS (SELECT 1 FROM request_traces t
+		                 WHERE t.trace_id = request_log_payloads.trace_id
+		                   AND (t.retry_count > 0 OR t.phase = 'fail'))`,
 		retryFailCutoffMs)
 	n2, _ := st.Exec(ctx,
 		`DELETE FROM request_log_payloads
 		  WHERE created_at < ?
-		    AND NOT EXISTS (SELECT 1 FROM request_logs b
-		                     WHERE b.trace_id = request_log_payloads.trace_id AND b.phase IN ('retry','fail'))`,
+		    AND NOT EXISTS (SELECT 1 FROM request_traces t
+		                     WHERE t.trace_id = request_log_payloads.trace_id
+		                       AND (t.retry_count > 0 OR t.phase = 'fail'))`,
 		normalCutoffMs)
 	if n1+n2 > 0 {
 		_, _ = st.Exec(ctx,

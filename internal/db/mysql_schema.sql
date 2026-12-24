@@ -333,6 +333,17 @@ CREATE TABLE IF NOT EXISTS request_traces (
     KEY idx_traces_has_payload (has_payload, ended_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+CREATE TABLE IF NOT EXISTS channel_attempts (
+    log_id BIGINT NOT NULL,
+    trace_id VARCHAR(128) NOT NULL,
+    created_at BIGINT NOT NULL,
+    channel_name VARCHAR(191) NOT NULL DEFAULT '',
+    channel_model_name VARCHAR(191) NOT NULL DEFAULT '',
+    PRIMARY KEY (log_id),
+    KEY idx_channel_attempts_created (created_at, channel_name, channel_model_name, trace_id),
+    KEY idx_channel_attempts_trace (trace_id, channel_model_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE IF NOT EXISTS log_stats_daily (
     day VARCHAR(10) NOT NULL,
     model_name VARCHAR(128) NOT NULL DEFAULT '',

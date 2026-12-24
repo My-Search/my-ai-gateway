@@ -107,7 +107,25 @@
 - `idx_traces_started(started_at)` — 时间范围计数 / 趋势 / 立方体补边。
 - `idx_traces_model_ended(model_name, ended_at, trace_id)` / `idx_traces_key_ended(gateway_api_key_id, ended_at, trace_id)` / `idx_traces_apikey_ended(api_key_name, ended_at, trace_id)` — 带筛选的排序分页与计数（覆盖）。
 
-### 3.4 统计立方体
+### 3.4 `channel_attempts`（渠道尝试事实表）
+
+路由过程明细（候选 `start` / `skip` / `retry`）可以按 `route_process_ttl_hours` 独立清理，
+清理时候选 `start` 行的尝试事实在同一事务内迁入本表，保证渠道尝试级统计（立方体重建、
+首尾不足整点修正、仪表盘 `% 渠道模型` 趋势）的 `attempts` 口径不因清理而丢失。
+
+| 列 | 说明 |
+| --- | --- |
+| `log_id INTEGER PRIMARY KEY` | 原 `request_logs.id`，幂等迁移（`INSERT OR IGNORE`） |
+| `trace_id TEXT NOT NULL` | 请求链路 ID |
+| `created_at INTEGER NOT NULL` | 原候选行时间（UTC epoch ms） |
+| `channel_name` / `channel_model_name` | 渠道 / 渠道模型 |
+
+- 索引：`idx_channel_attempts_created(created_at, channel_name, channel_model_name, trace_id)`、
+  `idx_channel_attempts_trace(trace_id, channel_model_name)`。
+- 与 `request_logs` 中未清理的候选 `start` 行按时间互斥（同一事务迁移并删除），统计查询
+  两者取并集；本表随日志保留天数一并清理，不单独保留。
+
+### 3.5 统计立方体
 
 `log_stats_daily` / `log_stats_hourly`（请求级，粒度 = 入口模型 × 成功渠道 × 成功渠道模型 × 网关 Key × 渠道 Key）：
 
@@ -161,7 +179,7 @@
 | 入口模型列表统计 / 趋势 | `log_stats_daily` + `request_traces`（当日 10 分钟桶） |
 | 渠道 / 密钥用量详情 | 累计与今日/本周/本月读立方体；「最近 30 条」均值读窄明细表覆盖索引 |
 | 入口模型关联 24h 性能 | `request_logs` 窄表 + `idx_logs_perf` 覆盖索引 |
-| 清理过期日志 | 删 `request_logs` / `request_traces` / `request_log_payloads`，**保留统计立方体** |
+| 清理过期日志 | 删 `request_logs` / `request_traces` / `request_log_payloads` / `channel_attempts`，**保留统计立方体**；`route_process_ttl_hours` 到期时只删路由过程明细，候选尝试先迁入 `channel_attempts`，统计不受影响 |
 
 ## 6. 迁移（v2.0.0，启动时自动执行，幂等）
 

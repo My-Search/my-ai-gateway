@@ -76,6 +76,17 @@ CREATE TABLE IF NOT EXISTS request_traces (
     has_payload INTEGER NOT NULL DEFAULT 0
 );
 
+-- 渠道尝试事实表：路由过程明细（候选 start / skip / retry）按 TTL 清理时，
+-- 其中的候选 start 行会先迁移到这里（log_id 主键幂等），供渠道尝试级统计
+-- 继续按原口径计算；本表随日志保留天数一并清理。
+CREATE TABLE IF NOT EXISTS channel_attempts (
+    log_id INTEGER PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    channel_name TEXT NOT NULL DEFAULT '',
+    channel_model_name TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS log_stats_daily (
     day TEXT NOT NULL,
     model_name TEXT NOT NULL DEFAULT '',
@@ -186,6 +197,10 @@ CREATE INDEX IF NOT EXISTS idx_traces_key_ended ON request_traces(gateway_api_ke
 CREATE INDEX IF NOT EXISTS idx_traces_apikey_ended ON request_traces(api_key_name, ended_at, trace_id);
 CREATE INDEX IF NOT EXISTS idx_traces_phase_ended ON request_traces(phase, ended_at);
 CREATE INDEX IF NOT EXISTS idx_traces_has_payload ON request_traces(ended_at) WHERE has_payload = 1;
+
+CREATE INDEX IF NOT EXISTS idx_channel_attempts_created ON channel_attempts(
+    created_at, channel_name, channel_model_name, trace_id);
+CREATE INDEX IF NOT EXISTS idx_channel_attempts_trace ON channel_attempts(trace_id, channel_model_name);
 `
 
 // legacyTimestampMs 把旧表的文本时间（'2026-01-02T03:04:05.123' / '2026-01-02 03:04:05'，
@@ -323,27 +338,46 @@ func traceCubeInsertSQL(table, bucketExpr, bucketCol string) string {
 }
 
 // channelCubeInsertSQL 生成渠道尝试级立方体的全量回填 SQL。
+// 候选尝试有两个互斥来源：尚未被路由过程清理的 request_logs 候选 start 行，
+// 以及清理时迁移出来的 channel_attempts；成功指标仍来自 request_logs 终态行。
 func channelCubeInsertSQL(table, bucketExpr, bucketCol string) string {
 	return `INSERT INTO ` + table + ` (
 		` + bucketCol + `, channel_name, channel_model_name,
 		attempts, success, prompt_tokens, completion_tokens, total_tokens,
 		ttfb_sum, ttfb_count, response_ms_sum, response_ms_count, speed_sum, speed_count)
 	SELECT
-		` + bucketExpr + `, channel_name, channel_model_name,
-		SUM(CASE WHEN phase = 'start' THEN 1 ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' THEN 1 ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' THEN prompt_tokens ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' THEN completion_tokens ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' THEN total_tokens ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' AND first_byte_ms IS NOT NULL AND first_byte_ms > 0 THEN first_byte_ms ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' AND first_byte_ms IS NOT NULL AND first_byte_ms > 0 THEN 1 ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' THEN response_time_ms ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' THEN 1 ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' AND completion_tokens > 0 AND response_time_ms > 0
-		         THEN completion_tokens * 1000.0 / response_time_ms ELSE 0 END),
-		SUM(CASE WHEN phase = 'success' AND completion_tokens > 0 AND response_time_ms > 0 THEN 1 ELSE 0 END)
-	FROM request_logs
-	WHERE phase IN ('start', 'success') AND channel_name != ''
+		bucket_col, channel_name, channel_model_name,
+		SUM(attempts), SUM(success),
+		SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens),
+		SUM(ttfb_sum), SUM(ttfb_count), SUM(response_ms_sum), SUM(response_ms_count),
+		SUM(speed_sum), SUM(speed_count)
+	FROM (
+		SELECT ` + bucketExpr + ` AS bucket_col, channel_name, channel_model_name,
+		       1 AS attempts, 0 AS success, 0 AS prompt_tokens, 0 AS completion_tokens, 0 AS total_tokens,
+		       0 AS ttfb_sum, 0 AS ttfb_count, 0 AS response_ms_sum, 0 AS response_ms_count,
+		       0.0 AS speed_sum, 0 AS speed_count
+		  FROM channel_attempts
+		 WHERE channel_name != ''
+		UNION ALL
+		SELECT ` + bucketExpr + ` AS bucket_col, channel_name, channel_model_name,
+		       1 AS attempts, 0 AS success, 0 AS prompt_tokens, 0 AS completion_tokens, 0 AS total_tokens,
+		       0 AS ttfb_sum, 0 AS ttfb_count, 0 AS response_ms_sum, 0 AS response_ms_count,
+		       0.0 AS speed_sum, 0 AS speed_count
+		  FROM request_logs
+		 WHERE phase = 'start' AND channel_name != ''
+		UNION ALL
+		SELECT ` + bucketExpr + ` AS bucket_col, channel_name, channel_model_name,
+		       0 AS attempts, 1 AS success, prompt_tokens, completion_tokens, total_tokens,
+		       CASE WHEN first_byte_ms IS NOT NULL AND first_byte_ms > 0 THEN first_byte_ms ELSE 0 END AS ttfb_sum,
+		       CASE WHEN first_byte_ms IS NOT NULL AND first_byte_ms > 0 THEN 1 ELSE 0 END AS ttfb_count,
+		       COALESCE(response_time_ms, 0) AS response_ms_sum,
+		       1 AS response_ms_count,
+		       CASE WHEN completion_tokens > 0 AND response_time_ms > 0
+		            THEN completion_tokens * 1000.0 / response_time_ms ELSE 0 END AS speed_sum,
+		       CASE WHEN completion_tokens > 0 AND response_time_ms > 0 THEN 1 ELSE 0 END AS speed_count
+		  FROM request_logs
+		 WHERE phase = 'success' AND channel_name != ''
+	) t
 	GROUP BY 1, 2, 3`
 }
 
@@ -376,7 +410,10 @@ func traceBuildSQL(from string) string {
 		COALESCE(MAX(CASE WHEN phase = 'success' THEN NULLIF(api_key_name, '') END), MAX(NULLIF(api_key_name, '')), ''),
 		COALESCE(MAX(CASE WHEN phase = 'success' THEN channel_name END), ''),
 		COALESCE(MAX(CASE WHEN phase = 'success' THEN channel_model_name END), ''),
-		MAX(CASE WHEN COALESCE(channel_model_name, '') != '' THEN 1 ELSE 0 END),
+		CASE WHEN MAX(CASE WHEN COALESCE(channel_model_name, '') != '' THEN 1 ELSE 0 END) = 1
+		       OR EXISTS (SELECT 1 FROM channel_attempts a
+		                   WHERE a.trace_id = ` + from + `.trace_id AND a.channel_model_name != '')
+		     THEN 1 ELSE 0 END,
 		MAX(protocol),
 		COALESCE(NULLIF(MAX(CASE WHEN phase = 'success' THEN reasoning_effort END), ''), MAX(NULLIF(reasoning_effort, ''))),
 		MAX(route_source),

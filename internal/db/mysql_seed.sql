@@ -54,6 +54,7 @@ INSERT IGNORE INTO db_schema_version (version, description) VALUES
 ('v1.59.0', '入口模型支持直接关联其它入口模型：新增 model_entry_rels（引用式，不复制快照）。'),
 ('v1.6.0', '熔断层级重构为两级：渠道级（按 API Key）/ 模型级'),
 ('v1.60.0', '请求日志列表「按模型 / API Key 筛选」时的覆盖索引。'),
+('v1.61.0', '系统配置：路由过程保留时长（route_process_ttl_hours）+ 渠道尝试事实表 channel_attempts。'),
 ('v1.7.0', '请求日志添加 token 用量字段，用于统计渠道/模型的 token 消耗'),
 ('v1.8.0', 'API密钥添加分享码字段，用于生成不可预测的分享链接'),
 ('v1.9.0', 'API密钥添加分享开关字段，支持可撤销分享');
@@ -65,6 +66,7 @@ INSERT IGNORE INTO admin_config (config_key, config_value, description) VALUES
 ('log_cleanup_enabled', '1', '日志定时清理开关，1=开启，0=关闭'),
 ('request_body_ttl_hours', '4', '请求数据保留时长（小时），超过此时间的 request_headers/body 将被清理，0=跟随日志保留天数'),
 ('retry_fail_ttl_hours', '', '重试/失败请求数据保留时长（小时），超过此时间的失败/重试记录的 request_headers/body 将被清理，留空=跟随请求数据保留时长，0=跟随日志保留天数'),
+('route_process_ttl_hours', '', '路由过程保留时长（小时），超过此时间的路由过程明细（路由到候选/跳过/重试）将被清理，留空或 0=跟随日志保留天数，随日志一并清理'),
 ('timeout_min_seconds', '20', '渠道模型请求最小超时时间（秒），自适应超时的下限，默认 20 秒'),
 ('timeout_max_seconds', '60', '渠道模型请求最大超时时间（秒），自适应超时的上限，默认 60 秒'),
 ('request_data_save_level', 'info', '原始请求数据保存级别：info=全部保存，warn=重试/错误时保存，error=仅失败时保存，none=从不保存'),
