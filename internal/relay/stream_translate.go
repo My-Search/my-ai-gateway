@@ -587,6 +587,115 @@ func isInertHeartbeat(data string) bool {
 	return false
 }
 
+// sseHasPayload reports whether a raw SSE data payload carries actual body
+// content: text, reasoning, tool calls, or a provider-specific content event.
+// It is deliberately one-sided: known inert shapes (comments, empty deltas,
+// role-only deltas, usage/finish frames, [DONE]) return false, while anything
+// unrecognized is treated as content so a new provider event type cannot make
+// a valid stream look empty. This is stricter than isInertHeartbeat (which only
+// protects the no-progress deadline) because a 2xx stream with no body content
+// must fail the candidate rather than be reported as a successful answer.
+func sseHasPayload(data, provider string) bool {
+	s := strings.TrimSpace(data)
+	if s == "" || s == "[DONE]" || strings.HasPrefix(s, ":") {
+		return false
+	}
+	var root map[string]any
+	if err := json.Unmarshal([]byte(s), &root); err != nil {
+		// Unparseable non-empty data: assume it carries content.
+		return true
+	}
+	switch provider {
+	case ProtoAnthropic:
+		switch strVal(root["type"]) {
+		case "ping", "message_start", "message_delta", "message_stop", "content_block_stop":
+			return false
+		case "content_block_delta":
+			delta, _ := root["delta"].(map[string]any)
+			return nonEmptyValue(delta["text"]) || nonEmptyValue(delta["thinking"]) ||
+				nonEmptyValue(delta["partial_json"]) || nonEmptyValue(delta["signature"])
+		case "content_block_start":
+			block, _ := root["content_block"].(map[string]any)
+			if block == nil {
+				return false
+			}
+			if strVal(block["type"]) == "tool_use" || strVal(block["type"]) == "server_tool_use" {
+				return true
+			}
+			return nonEmptyValue(block["text"]) || nonEmptyValue(block["thinking"])
+		}
+		return true
+	case ProtoResponses:
+		switch strVal(root["type"]) {
+		case "response.created", "response.in_progress", "response.completed", "response.failed",
+			"response.output_text.done", "response.function_call_arguments.done",
+			"response.reasoning_summary_text.done", "response.content_part.done",
+			"response.output_item.done":
+			return false
+		case "response.output_text.delta", "response.function_call_arguments.delta",
+			"response.reasoning_summary_text.delta":
+			return nonEmptyValue(root["delta"])
+		case "response.output_item.added":
+			item, _ := root["item"].(map[string]any)
+			if item == nil {
+				return false
+			}
+			t := strVal(item["type"])
+			return t == "function_call" || t == "message" || t == "reasoning"
+		}
+		return true
+	default:
+		// OpenAI-compatible chat streams.
+		choices, ok := root["choices"].([]any)
+		if !ok {
+			// Usage-only / metadata frames carry no answer content.
+			if _, hasUsage := root["usage"]; hasUsage {
+				return false
+			}
+			return true
+		}
+		for _, c := range choices {
+			choice, _ := c.(map[string]any)
+			if choice == nil {
+				continue
+			}
+			if nonEmptyValue(choice["text"]) || nonEmptyValue(choice["message"]) {
+				return true
+			}
+			delta, _ := choice["delta"].(map[string]any)
+			if delta == nil {
+				continue
+			}
+			for k, v := range delta {
+				if k == "role" {
+					continue
+				}
+				if nonEmptyValue(v) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+// nonEmptyValue reports whether a JSON value from a stream delta represents
+// actual content (non-empty string, non-empty array/object, or number/bool).
+func nonEmptyValue(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(x) != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		return true
+	}
+}
+
 // ExtractTextContentFromRawData mirrors SseHandler.extractTextContentFromRawData.
 func ExtractTextContentFromRawData(rawData, provider string) string {
 	var root map[string]any

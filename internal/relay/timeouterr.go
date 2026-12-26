@@ -7,6 +7,27 @@ import (
 	"time"
 )
 
+// EmptyUpstreamContentMessage is the caller-facing reason for a 2xx response
+// that carried no usable body content. It is exported so the circuit probe
+// reports the same wording instead of duplicating the string.
+const EmptyUpstreamContentMessage = "上游返回 200 但内容为空"
+
+// EmptyContentError marks an upstream 2xx that carried no usable body content.
+// It is a candidate fault (so the circuit breaker is tripped), but explicitly
+// not a timeout: the candidate must be tried once only, must not record a
+// timeout sample, and the caller must receive a 503 with a dedicated message.
+type EmptyContentError struct{}
+
+func (e *EmptyContentError) Error() string { return EmptyUpstreamContentMessage }
+
+func isEmptyContentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var e *EmptyContentError
+	return errors.As(err, &e)
+}
+
 // TimeoutError is a structured wrapper for timeout-related errors that
 // carry semantic metadata, avoiding fragile string-pattern matching.
 // This mirrors the approach of new-api's NewAPIError errorCode/errorType
@@ -100,9 +121,7 @@ func isTimeoutError(err error) bool {
 	return strings.Contains(msg, "timeout") ||
 		strings.Contains(msg, "timed out") ||
 		strings.Contains(msg, "did not observe") ||
-		strings.Contains(msg, "stream idle timeout") ||
-		strings.Contains(msg, "empty response") ||
-		strings.Contains(msg, "treated as timeout")
+		strings.Contains(msg, "stream idle timeout")
 }
 
 // newFirstByteTimeout returns a TimeoutError for the "no event before timeout"
@@ -133,15 +152,5 @@ func newStreamNoProgressTimeout(d time.Duration) *TimeoutError {
 		Upstream: true,
 		Stage:    "stream_no_progress",
 		Wrapped:  errors.New("stream no progress timeout (" + itoa(int(d/time.Millisecond)) + "ms)"),
-	}
-}
-
-// newEmptyResponseTimeout returns a TimeoutError for upstream returning an
-// empty body with a 2xx status (treated as timeout for retry purposes).
-func newEmptyResponseTimeout() *TimeoutError {
-	return &TimeoutError{
-		Upstream: true,
-		Stage:    "empty_response",
-		Wrapped:  errors.New("Provider returned empty response, treated as timeout"),
 	}
 }

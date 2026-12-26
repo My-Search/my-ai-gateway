@@ -285,8 +285,12 @@ func (c *RelayCore) RelayNonStream(ctx context.Context, req *InternalRequest, au
 			c.handleFailure(ctx, req, candidate)
 			remaining = removeCandidate(remaining, candidate)
 			lastErr = err
+			skipReason := "重试耗尽跳过 "
+			if isEmptyContentError(err) {
+				skipReason = "空 200 跳过 "
+			}
 			c.logPhase(ctx, traceID, gwKeyID, candidate, req, PhaseSkip,
-				"重试耗尽跳过 "+candidateLabel(candidate)+" 原因: "+err.Error(), retryIndex, nil, nil)
+				skipReason+candidateLabel(candidate)+" 原因: "+err.Error(), retryIndex, nil, nil)
 			retryIndex++
 			continue
 		}
@@ -327,6 +331,9 @@ func (c *RelayCore) RelayNonStream(ctx context.Context, req *InternalRequest, au
 	}
 
 	failMsg := buildFailMessage(lastErr)
+	if isEmptyContentError(lastErr) {
+		failMsg = EmptyUpstreamContentMessage
+	}
 	if c.LogWriter != nil {
 		c.LogWriter.WriteFail(ctx, traceID, req.Model, gwKeyID, "error", failMsg, elapsed, nil, retryIndex)
 	}
@@ -356,9 +363,9 @@ func (c *RelayCore) invokeCandidateWithRetries(ctx context.Context, traceID stri
 		cancel()
 
 		if err == nil && strings.TrimSpace(body) == "" {
-			slog.Warn("候选返回空响应", "channel", candidate.ChannelName, "model", candidate.ModelName,
+			slog.Warn("候选返回空 200，判为候选故障且不重试", "channel", candidate.ChannelName, "model", candidate.ModelName,
 				"attempt", attempt, "maxAttempts", maxAttempts)
-			err = newEmptyResponseTimeout()
+			return "", nil, &EmptyContentError{}
 		}
 		if err == nil {
 			return body, fbMs, nil
@@ -393,6 +400,12 @@ func (c *RelayCore) invokeCandidateWithRetries(ctx context.Context, traceID stri
 		// where the same check precedes RecordTimeout.
 		var nre *NonRetryableProviderError
 		if errors.As(err, &nre) {
+			return "", nil, err
+		}
+
+		// An empty 200 is a candidate fault (trips the breaker) but not a timeout:
+		// one attempt only, and no fake latency sample in the adaptive timeout.
+		if isEmptyContentError(err) {
 			return "", nil, err
 		}
 
@@ -684,8 +697,12 @@ func (c *RelayCore) RelayStream(ctx context.Context, req *InternalRequest, authH
 		c.handleFailure(ctx, currentReq, candidate)
 		remaining = removeCandidate(remaining, candidate)
 		lastErr = firstByte.err
+		skipReason := "重试耗尽跳过 "
+		if isEmptyContentError(firstByte.err) {
+			skipReason = "空 200 跳过 "
+		}
 		c.logPhase(ctx, traceID, gwKeyID, candidate, req, PhaseSkip,
-			"重试耗尽跳过 "+candidateLabel(candidate)+" 原因: "+firstByte.err.Error(), retryIndex, nil, nil)
+			skipReason+candidateLabel(candidate)+" 原因: "+firstByte.err.Error(), retryIndex, nil, nil)
 		retryIndex++
 		if internalClient && sink.OnEvent != nil {
 			sink.OnEvent("", BuildRoutingProgressJSON("switching", candidate.ChannelType,
@@ -710,6 +727,9 @@ func (c *RelayCore) RelayStream(ctx context.Context, req *InternalRequest, authH
 	}
 
 	failMsg := buildFailMessage(lastErr)
+	if isEmptyContentError(lastErr) {
+		failMsg = EmptyUpstreamContentMessage
+	}
 	if c.LogWriter != nil {
 		c.LogWriter.WriteFail(ctx, traceID, req.Model, gwKeyID, "error", failMsg,
 			elapsed, nil, retryIndex)
@@ -778,6 +798,11 @@ func (c *RelayCore) streamCandidateLoop(ctx context.Context, traceID string, gwK
 
 		var nre *NonRetryableProviderError
 		if errors.As(err, &nre) {
+			return streamResult{err: err, firstByteMs: firstByteMs}
+		}
+		// An empty 200 is a candidate fault (trips the breaker), never retried
+		// for the same candidate and never recorded as a timeout sample.
+		if isEmptyContentError(err) {
 			return streamResult{err: err, firstByteMs: firstByteMs}
 		}
 		attemptDuration := time.Since(attemptStart).Milliseconds()
@@ -863,6 +888,36 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 	}
 
 	var firstByte *int64
+	// SSE 帧在确认流内确实有正文之前先缓冲：一条只有心跳 / 空 delta / 角色帧 /
+	// [DONE] 的 200 流不会把任何帧发给调用方，而是判为候选故障继续路由。
+	// 首个含正文的帧到达时按原顺序放行此前缓冲的全部帧，之后直通转发——正文
+	// 之后的帧（finish_reason / usage 等）必须立刻按序处理，否则终结帧会抢在
+	// 它们之前发出，跨协议翻译会重复输出 message_delta/message_stop。
+	var payloadSeen bool
+	var pending []SseEvent
+	emit := func(ev SseEvent) {
+		if payloadSeen {
+			c.processSseEvent(ev, provider, clientFormat, req.Model, state, acc, sink, traceID)
+			return
+		}
+		if ev.Data != "[DONE]" && sseHasPayload(ev.Data, provider) {
+			payloadSeen = true
+			for _, p := range pending {
+				c.processSseEvent(p, provider, clientFormat, req.Model, state, acc, sink, traceID)
+			}
+			pending = nil
+			c.processSseEvent(ev, provider, clientFormat, req.Model, state, acc, sink, traceID)
+			return
+		}
+		pending = append(pending, ev)
+	}
+	// flushPending 兜底：正文确认后 pending 本应为空，仅在异常路径下清空。
+	flushPending := func() {
+		for _, p := range pending {
+			c.processSseEvent(p, provider, clientFormat, req.Model, state, acc, sink, traceID)
+		}
+		pending = nil
+	}
 	// 脱敏还原器：开关开启，或此前脱敏过（值库非空，响应仍可能带回占位符）
 	// 时挂上；从未用过脱敏时为 nil，零开销。
 	var restorer *streamRestorer
@@ -923,20 +978,32 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 					// 脱敏还原在 restorer 内完成：占位符会被模型按 token 拆进
 					// 多个 SSE 事件，需要扣住相关事件等补齐后统一还原。刻意
 					// 不查开关——开关中途关闭也要把已脱敏的值还原回来。
-					if c.dispatchSseBlock(block, provider, clientFormat, req.Model, state, acc, sink, traceID, restorer) {
+					if c.dispatchSseBlock(block, provider, clientFormat, req.Model, state, acc, sink, traceID, restorer, emit) {
 						// Real content reached the caller: the stream is making
 						// progress, so restart the no-progress deadline.
 						resetTimer(noProgress, noProgressMs)
 					}
 				}
 			}
-				if readErr != nil {
-					if readErr == io.EOF {
-						// 先放行脱敏还原器扣住的事件，再发翻译终结帧，保持事件顺序。
-						for _, ev := range restorer.flush() {
-							c.processSseEvent(ev, provider, clientFormat, req.Model, state, acc, sink, traceID)
+			if readErr != nil {
+				if readErr == io.EOF {
+					// 先放行脱敏还原器扣住的事件（计入正文判定），再按序发出缓冲帧。
+					for _, ev := range restorer.flush() {
+						emit(ev)
+					}
+					// 流尾残留的未完整 SSE 块也按同样规则处理。
+					if trimmed := strings.TrimSpace(string(buf)); trimmed != "" {
+						for _, ev := range ParseSseEventBlock(trimmed) {
+							emit(ev)
 						}
-						// Flush translator terminator (Java translateStreamEnd).
+						buf = buf[:0]
+					}
+					if !payloadSeen {
+						// 整条流没有任何正文帧（只有心跳 / 空 delta / 角色帧 /
+						// [DONE]）：判为候选故障，不向调用方输出任何帧。
+						return &EmptyContentError{}, firstByte
+					}
+					// Flush translator terminator (Java translateStreamEnd).
 					if clientFormat != provider {
 						if flushed := TranslateStreamEnd(state, provider, req.Model); len(flushed) > 0 {
 							for _, payload := range flushed {
@@ -944,9 +1011,7 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 							}
 						}
 					}
-					if firstByte == nil {
-						return newEmptyResponseTimeout(), firstByte
-					}
+					flushPending()
 					return nil, firstByte
 				}
 				return readErr, firstByte
@@ -981,14 +1046,15 @@ func (c *RelayCore) callProviderStream(ctx context.Context, req *InternalRequest
 // during the hold still trips the no-progress deadline.
 func (c *RelayCore) dispatchSseBlock(block, provider, clientFormat, originalModel string,
 	state StreamTranslateState, acc *streamAccumulator, sink StreamSink, traceID string,
-	restorer *streamRestorer) bool {
+	restorer *streamRestorer, emit func(SseEvent)) bool {
 
 	progress := false
 	for _, ev := range ParseSseEventBlock(block) {
 		for _, e := range feedStreamEvent(restorer, ev) {
-			if c.processSseEvent(e, provider, clientFormat, originalModel, state, acc, sink, traceID) {
+			if e.Data != "[DONE]" && !isInertHeartbeat(e.Data) {
 				progress = true
 			}
+			emit(e)
 		}
 	}
 	return progress

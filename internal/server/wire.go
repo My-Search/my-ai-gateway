@@ -69,6 +69,9 @@ func WireRelayRuntime(core *relay.RelayCore, st *store.Store, cfgSvc *service.Co
 			// 读取响应体作为失败详情（成功时不会展示）；连接异常时上面已返回错误详情。
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, probeDetailReadLimit))
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if strings.TrimSpace(string(raw)) == "" {
+					return circuit.ProbeResult{StatusCode: resp.StatusCode, Detail: relay.EmptyUpstreamContentMessage}
+				}
 				return circuit.ProbeResult{Alive: true, StatusCode: resp.StatusCode}
 			}
 			return circuit.ProbeResult{StatusCode: resp.StatusCode, Detail: string(raw)}

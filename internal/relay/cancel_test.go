@@ -335,7 +335,7 @@ func TestIsCanceledErrorClassification(t *testing.T) {
 		{"bare canceled", context.Canceled, true},
 		{"deadline", context.DeadlineExceeded, false},
 		{"first byte timeout", newFirstByteTimeout(1000), false},
-		{"empty response", newEmptyResponseTimeout(), false},
+		{"empty 200", &EmptyContentError{}, false},
 		{"upstream eof", io.EOF, false},
 	}
 	for _, tc := range cases {
